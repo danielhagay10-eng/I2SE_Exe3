@@ -1,0 +1,37 @@
+{
+  "building": {
+    "min_floor": 0,
+    "max_floor": 10,
+    "elevators": [
+      {
+        "id": 0,
+        "initial_floor": 0,
+        "capacity": 8,
+        "speed_floors_per_sec": 1.5,
+        "floor_transition_time": 1.0,
+        "door_open_time": 1.5,
+        "door_close_time": 1.5,
+        "start_time": 0.8,
+        "stop_time": 0.8
+      },
+      {
+        "id": 1,
+        "initial_floor": 0,
+        "capacity": 8,
+        "speed_floors_per_sec": 1.5,
+        "floor_transition_time": 1.0,
+        "door_open_time": 1.5,
+        "door_close_time": 1.5,
+        "start_time": 0.8,
+        "stop_time": 0.8
+      }
+    ]
+  },
+  "simulation": {
+    "dt": 0.1,
+    "duration_sec": 300.0,
+    "num_calls": 50,
+    "traffic_profile": "UNIFORM",
+    "random_seed": 42
+  }
+}
