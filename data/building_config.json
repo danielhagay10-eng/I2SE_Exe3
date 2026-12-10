@@ -1,37 +1,54 @@
 {
+  "seed": 42,
   "building": {
-    "min_floor": 0,
-    "max_floor": 10,
+    "name": "Ariel Tower",
+    "address": "1 Science Park, Ariel",
+    "floors": {
+      "min": -2,
+      "max": 20
+    },
+    "metadata": {
+      "building_type": "office",
+      "lobby_floor": 0,
+      "occupants": 900,
+      "timezone": "Asia/Jerusalem"
+    },
     "elevators": [
       {
-        "id": 0,
+        "id": "E1",
+        "floors": {
+          "min": -2,
+          "max": 20
+        },
         "initial_floor": 0,
-        "capacity": 8,
-        "speed_floors_per_sec": 1.5,
-        "floor_transition_time": 1.0,
-        "door_open_time": 1.5,
-        "door_close_time": 1.5,
-        "start_time": 0.8,
-        "stop_time": 0.8
+        "max_weight_kg": 1000,
+        "max_persons": 13,
+        "door_open_s": 2.0,
+        "door_close_s": 2.5,
+        "max_speed_floors_per_s": 0.8,
+        "acceleration_floors_per_s2": 0.3,
+        "boarding_time_s": {
+          "mean": 1.2,
+          "std": 0.3,
+          "min": 0.3
+        }
       },
       {
-        "id": 1,
-        "initial_floor": 0,
-        "capacity": 8,
-        "speed_floors_per_sec": 1.5,
-        "floor_transition_time": 1.0,
-        "door_open_time": 1.5,
-        "door_close_time": 1.5,
-        "start_time": 0.8,
-        "stop_time": 0.8
+        "id": "E2",
+        "floors": [0, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20],
+        "initial_floor": 10,
+        "max_weight_kg": 1600,
+        "max_persons": 20,
+        "door_open_s": 1.8,
+        "door_close_s": 2.2,
+        "max_speed_floors_per_s": 1.2,
+        "acceleration_floors_per_s2": 0.4,
+        "boarding_time_s": {
+          "mean": 1.0,
+          "std": 0.2,
+          "min": 0.3
+        }
       }
     ]
-  },
-  "simulation": {
-    "dt": 0.1,
-    "duration_sec": 300.0,
-    "num_calls": 50,
-    "traffic_profile": "UNIFORM",
-    "random_seed": 42
   }
 }

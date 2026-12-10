@@ -1,0 +1,307 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Smart Elevator Allocation - Shared Class Contract",
+  "$ref": "#/$defs/SimulationConfig",
+  "$defs": {
+    "Floors": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "min": {
+              "type": "integer"
+            },
+            "max": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "min",
+            "max"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      ]
+    },
+    "SimulationConfig": {
+      "type": "object",
+      "properties": {
+        "seed": {
+          "type": "integer"
+        },
+        "building": {
+          "$ref": "#/$defs/Building"
+        }
+      },
+      "required": [
+        "seed",
+        "building"
+      ],
+      "additionalProperties": false
+    },
+    "Building": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "address": {
+          "type": "string"
+        },
+        "floors": {
+          "$ref": "#/$defs/Floors"
+        },
+        "metadata": {
+          "$ref": "#/$defs/BuildingMetadata"
+        },
+        "elevators": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Elevator"
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "name",
+        "floors",
+        "elevators"
+      ],
+      "additionalProperties": false
+    },
+    "BuildingMetadata": {
+      "type": "object",
+      "properties": {
+        "building_type": {
+          "enum": [
+            "office",
+            "residential",
+            "hotel",
+            "hospital",
+            "mixed"
+          ]
+        },
+        "lobby_floor": {
+          "type": "integer"
+        },
+        "occupants": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "timezone": {
+          "type": "string"
+        },
+        "notes": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Elevator": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "floors": {
+          "$ref": "#/$defs/Floors"
+        },
+        "initial_floor": {
+          "type": "integer"
+        },
+        "max_weight_kg": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "max_persons": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "door_open_s": {
+          "type": "number",
+          "minimum": 0
+        },
+        "door_close_s": {
+          "type": "number",
+          "minimum": 0
+        },
+        "max_speed_floors_per_s": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "acceleration_floors_per_s2": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "boarding_time_s": {
+          "type": "object",
+          "properties": {
+            "mean": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "std": {
+              "type": "number",
+              "minimum": 0
+            },
+            "min": {
+              "type": "number",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "mean",
+            "std",
+            "min"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "id",
+        "floors",
+        "initial_floor",
+        "max_weight_kg",
+        "max_persons",
+        "door_open_s",
+        "door_close_s",
+        "max_speed_floors_per_s",
+        "acceleration_floors_per_s2",
+        "boarding_time_s"
+      ],
+      "additionalProperties": false
+    },
+    "ElevatorState": {
+      "type": "object",
+      "properties": {
+        "elevator_id": {
+          "type": "string"
+        },
+        "time_s": {
+          "type": "number",
+          "minimum": 0
+        },
+        "floor": {
+          "type": "integer"
+        },
+        "queue": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          }
+        },
+        "persons": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "load_kg": {
+          "type": "number",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "elevator_id",
+        "time_s",
+        "floor",
+        "queue"
+      ],
+      "additionalProperties": false
+    },
+    "Request": {
+      "type": "object",
+      "properties": {
+        "request_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "time_s": {
+          "type": "number",
+          "minimum": 0
+        },
+        "src": {
+          "type": "integer"
+        },
+        "dst": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "request_id",
+        "time_s",
+        "src",
+        "dst"
+      ],
+      "additionalProperties": false
+    },
+    "Response": {
+      "type": "object",
+      "properties": {
+        "request_id": {
+          "type": "string"
+        },
+        "elevator_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id",
+        "elevator_id"
+      ],
+      "additionalProperties": false
+    },
+    "RequestsCsvRow": {
+      "$ref": "#/$defs/Request"
+    },
+    "OutputCsvRow": {
+      "type": "object",
+      "properties": {
+        "request_id": {
+          "type": "string"
+        },
+        "time_s": {
+          "type": "number",
+          "minimum": 0
+        },
+        "src": {
+          "type": "integer"
+        },
+        "dst": {
+          "type": "integer"
+        },
+        "elevator_id": {
+          "type": "string"
+        },
+        "event": {
+          "enum": [
+            "ASSIGN",
+            "PICKUP",
+            "DROPOFF"
+          ]
+        },
+        "floor": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "request_id",
+        "time_s",
+        "src",
+        "dst",
+        "elevator_id",
+        "event",
+        "floor"
+      ],
+      "additionalProperties": false
+    }
+  }
+}
