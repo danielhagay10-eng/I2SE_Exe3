@@ -131,9 +131,9 @@ Covers `simulator/elevator.py` against Contract `Floors`, `Elevator`, `ElevatorS
 
 ---
 
-### 4.3 `Building` — `tests/test_building.py` (Implemented — 12 tests)
+### 4.3 `Building` — `tests/test_building.py` (Implemented — 14 tests)
 
-Covers `simulator/building.py` against Contract `SimulationConfig`, `Building`, `BuildingMetadata`, and Section 13 Rules 1, 2, 6, 7, 8.
+Covers `simulator/building.py` against Contract `SimulationConfig`, `Building`, `BuildingMetadata`, Section 13 Rules 1, 2, 6, 7, 8, and dynamic `create_custom_config()`.
 
 | Test Case | Category | Description | Expected Behavior |
 | :--- | :--- | :--- | :--- |
@@ -149,12 +149,14 @@ Covers `simulator/building.py` against Contract `SimulationConfig`, `Building`, 
 | `test_get_all_snapshots_matches_contract_schema` | Serialization | Calls `get_all_snapshots()` with and without sensors and round-trips through JSON. | Returns valid `ElevatorState` list matching schema without `load_kg`. |
 | `test_from_json_missing_file_raises` | Error Handling | Calls `Building.from_json()` on a nonexistent path. | Raises `FileNotFoundError`. |
 | `test_repr_contains_summary` | Utility | Checks `repr(building)` formatting. | Includes building name, floor bounds, elevator count, and seed. |
+| `test_create_custom_config_any_floors_and_elevators` | Dynamic Builder | Generates 100-floor/5-elevator configs (with and without smart zoning) and a basement tower. | Strictly passes `Building(cfg)` validation with full serviceability. |
+| `test_create_custom_config_invalid_arguments_raise` | Validation | Passes `num_floors < 2`, `num_elevators < 1`, or `max_persons < 1`. | Raises `ValueError`. |
 
 ---
 
-### 4.4 `ElevatorAllocator` — `tests/test_allocator.py` (Implemented — 10 tests)
+### 4.4 `ElevatorAllocator` — `tests/test_allocator.py` (Implemented — 14 tests)
 
-Covers `simulator/allocator.py` (`"LOCAL"` marginal-cost heuristic + `"ESP32"` deferred stub).
+Covers `simulator/allocator.py` (`"LOCAL"` LOOK/SCAN + pairwise marginal-cost heuristic, motion consistency, zone specialization + `"ESP32"` deferred stub) and `data/skyscraper_100.json`.
 
 | Test Case | Category | Description | Expected Behavior |
 | :--- | :--- | :--- | :--- |
@@ -168,6 +170,10 @@ Covers `simulator/allocator.py` (`"LOCAL"` marginal-cost heuristic + `"ESP32"` d
 | `test_allocate_avoids_full_elevator_using_capacity_penalty` | Capacity | Competes a full car (`1/1`) at floor `0` against a farther idle car at floor `8`. | Assigns to the car with free capacity (`E2`) instead of overflowing `E1`. |
 | `test_allocate_deterministic_tie_breaking` | Determinism | Dispatches two identical calls when identical cars `E2`, `E1` start at floor `0`. | Picks `E1` first (lexicographic tie-break), then `E2` (load balance). |
 | `test_allocate_updates_call_and_valid_response_dict` | Integration / Contract | Verifies post-allocation side effects on `Call` and `Elevator`. | Sets `assigned_elevator`, appends to `active_calls`, updates `stop_queue`, and emits valid `Response`. |
+| `test_look_resequencing_eliminates_zigzags` | Optimization / LOOK | Evaluates overlapping UP calls `(10->40)`, `(30->60)`, `(20->50)`. | Produces zigzag-free monotonic sweep `[10, 20, 30, 40, 50, 60]`. |
+| `test_motion_consistency_avoids_midflight_reversal` | Motion Consistency | Tests adding `(2->0)` while elevator moves UP past floor `5` toward `12`. | Finishes `12` first (`[12, 2, 0]`) instead of abruptly reversing mid-flight. |
+| `test_zone_specialization_protects_connector_elevator` | Zoning | Competes equal-speed 100-floor connector vs 51-floor express car on `(0->80)`. | Assigns to `E_express` to keep connector free for cross-zone trips. |
+| `test_skyscraper_100_end_to_end_all_calls_served` | Scale / Integration | Runs 40 `UP_PEAK` calls on `data/skyscraper_100.json` (100 floors, 5 elevators). | All 40 calls complete cleanly with every assignment satisfying Rule 8. |
 
 ---
 
@@ -208,9 +214,9 @@ Covers `simulator/simulation_engine.py` and full end-to-end integration against 
 
 ---
 
-### 4.7 `main.py` CLI Entry Point — `tests/test_main.py` (Implemented — 4 tests)
+### 4.7 `main.py` CLI Entry Point — `tests/test_main.py` (Implemented — 6 tests)
 
-Covers `main.py` end-to-end CLI workflows (`--config`, `--requests`, `--generate-only`, `--output`, and error handling).
+Covers `main.py` end-to-end CLI workflows (`--config`, `--floors`, `--elevators`, `--requests`, `--generate-only`, `--output`, and error handling).
 
 | Test Case | Category | Description | Expected Behavior |
 | :--- | :--- | :--- | :--- |
@@ -218,6 +224,8 @@ Covers `main.py` end-to-end CLI workflows (`--config`, `--requests`, `--generate
 | `test_main_generate_only_creates_requests_without_output` | CLI Mode | Runs `--generate-only` with `8` calls. | Returns `0`, writes `requests.csv`, does not create `output.csv`. |
 | `test_main_with_existing_requests_csv` | Interoperability | Runs `--requests` on a pre-existing contract `requests.csv`. | Returns `0`, simulates exact loaded requests, writes 6 `output.csv` rows. |
 | `test_main_invalid_flags_and_missing_config_return_nonzero` | Error Handling | Tests missing config path, `--generate-only` + `--requests` conflict, and `--mode ESP32`. | Returns exit code `1` cleanly without unhandled exceptions. |
+| `test_main_custom_floors_and_elevators_cli` | Dynamic CLI | Runs `--floors 30 --elevators 4 --num-calls 12` without a JSON file. | Returns `0`, builds 30-floor/4-elevator tower, writes valid `output.csv`. |
+| `test_main_floors_and_config_conflict_returns_error` | CLI Validation | Combines `--config` with `--floors`. | Returns exit code `1` cleanly. |
 
 ---
 

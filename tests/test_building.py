@@ -235,6 +235,42 @@ class TestBuilding(unittest.TestCase):
         self.assertIn("elevators=2", text)
         self.assertIn("seed=42", text)
 
+    def test_create_custom_config_any_floors_and_elevators(self) -> None:
+        """Dynamically generates contract-valid configs for any floors/elevators with or without zoning."""
+        # 100 floors, 5 elevators with smart zoning -> local + express + all-floor connector
+        cfg_100 = Building.create_custom_config(num_floors=100, num_elevators=5, smart_zoning=True)
+        b_100 = Building(cfg_100)
+        self.assertEqual(len(b_100.floors), 100)
+        self.assertEqual(len(b_100.elevators), 5)
+        self.assertEqual(b_100.min_floor, 0)
+        self.assertEqual(b_100.max_floor, 99)
+        # Cross-zone trip 10 -> 90 is serviceable via E5 connector
+        self.assertTrue(len(b_100.get_capable_elevators(10, 90)) >= 1)
+        # Express cars exist (strict subset of 100 floors)
+        self.assertTrue(any(len(e.floors) < 100 for e in b_100.elevators))
+
+        # Same building with smart_zoning=False -> every elevator serves all 100 floors
+        cfg_all = Building.create_custom_config(num_floors=100, num_elevators=5, smart_zoning=False)
+        b_all = Building(cfg_all)
+        self.assertTrue(all(len(e.floors) == 100 for e in b_all.elevators))
+
+        # Basement building (-2..9 = 12 floors, 2 elevators)
+        cfg_base = Building.create_custom_config(num_floors=12, num_elevators=2, min_floor=-2, seed=7)
+        b_base = Building(cfg_base)
+        self.assertEqual(b_base.min_floor, -2)
+        self.assertEqual(b_base.max_floor, 9)
+        self.assertEqual(b_base.metadata["lobby_floor"], 0)
+        self.assertEqual(b_base.seed, 7)
+
+    def test_create_custom_config_invalid_arguments_raise(self) -> None:
+        """Rejects num_floors < 2, num_elevators < 1, max_persons < 1, or non-int arguments."""
+        with self.assertRaises(ValueError):
+            Building.create_custom_config(num_floors=1, num_elevators=2)
+        with self.assertRaises(ValueError):
+            Building.create_custom_config(num_floors=10, num_elevators=0)
+        with self.assertRaises(ValueError):
+            Building.create_custom_config(num_floors=10, num_elevators=2, max_persons=0)
+
 
 if __name__ == "__main__":
     unittest.main()

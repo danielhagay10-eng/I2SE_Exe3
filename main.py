@@ -1,14 +1,17 @@
 """Command-line entry point for the Smart Elevator Allocation Simulator.
 
-Supports four main workflows aligned with the shared class contract:
-    1. Full end-to-end headless run (generate requests -> simulate -> export output.csv):
-           python main.py
-    2. Interactive real-time GUI visualizer (with exact time-ratio speed control):
+Supports five main workflows aligned with the shared class contract:
+    1. Interactive GUI with startup dialog asking for floors, elevators, and calls:
            python main.py --gui
-           python main.py --gui --speed 5 --profile UP_PEAK --num-calls 40
-    3. Run simulator on an existing contract `requests.csv`:
+    2. Direct custom building size (headless or GUI) without editing any JSON:
+           python main.py --floors 100 --elevators 5 --num-calls 150 --profile UP_PEAK
+           python main.py --floors 100 --elevators 5 --gui --speed 10
+    3. Full end-to-end headless run from a JSON config:
+           python main.py
+           python main.py --config data/skyscraper_100.json --num-calls 150
+    4. Run simulator on an existing contract `requests.csv`:
            python main.py --config data/building_config.json --requests path/to/requests.csv --output output/output.csv
-    4. Generate a standalone `requests.csv` file only:
+    5. Generate a standalone `requests.csv` file only:
            python main.py --generate-only --num-calls 100 --duration 600 --profile UP_PEAK --save-requests output/requests.csv
 """
 
@@ -39,8 +42,34 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--config",
         type=Path,
-        default=DEFAULT_CONFIG_PATH,
-        help=f"Path to SimulationConfig JSON file (default: {DEFAULT_CONFIG_PATH}).",
+        default=None,
+        help=(
+            f"Path to SimulationConfig JSON file (default in headless mode: {DEFAULT_CONFIG_PATH}; "
+            "omitting --config with --gui opens the interactive setup dialog)."
+        ),
+    )
+    parser.add_argument(
+        "--floors",
+        type=int,
+        default=None,
+        help="Dynamically build a custom tower with this many floors (>= 2) instead of loading a JSON file.",
+    )
+    parser.add_argument(
+        "--min-floor",
+        type=int,
+        default=0,
+        help="Lowest floor index when using --floors/--elevators (default: 0; e.g., -2 for basement).",
+    )
+    parser.add_argument(
+        "--elevators",
+        type=int,
+        default=None,
+        help="Dynamically build a custom tower with this many elevators (>= 1) instead of loading a JSON file.",
+    )
+    parser.add_argument(
+        "--no-smart-zoning",
+        action="store_true",
+        help="When using --floors/--elevators, make every elevator serve all floors (disables local/express zoning).",
     )
     parser.add_argument(
         "--requests",
@@ -162,7 +191,7 @@ def format_metrics_report(
 
 
 def run_simulation_cli(args: argparse.Namespace) -> dict:
-    """Execute the requested CLI workflow (generate-only or full simulation).
+    """Execute the requested CLI workflow (GUI setup dialog, generate-only, or headless run).
 
     Args:
         args: Parsed CLI arguments from `build_arg_parser()`.
@@ -171,8 +200,51 @@ def run_simulation_cli(args: argparse.Namespace) -> dict:
         Summary dictionary (either `SimulationEngine.get_metrics()` or generation metadata
         when `args.generate_only` is True).
     """
-    # 1. Load and validate building configuration (SimulationConfig JSON)
-    building = Building.from_json(args.config)
+    if args.generate_only and args.gui:
+        raise ValueError("--generate-only cannot be combined with --gui.")
+
+    using_custom_size = args.floors is not None or args.elevators is not None
+    if using_custom_size and args.config is not None:
+        raise ValueError("Cannot combine --config with --floors/--elevators.")
+
+    # Interactive GUI startup dialog when user runs `python main.py --gui` without specifying
+    # a fixed --config file, --floors/--elevators, or --requests file.
+    if args.gui and not using_custom_size and args.config is None and args.requests is None:
+        return launch_gui(
+            dt=args.dt,
+            initial_speed=args.speed,
+            output_path=args.output,
+            mode=args.mode,
+            esp32_endpoint=args.esp32_endpoint,
+            prompt_on_start=True,
+            setup_defaults={
+                "num_calls": args.num_calls,
+                "duration": args.duration,
+                "profile": args.profile,
+                "speed": args.speed,
+                "seed": 42 if args.seed is None else args.seed,
+                "smart_zoning": not args.no_smart_zoning,
+            },
+        )
+
+    # 1. Build or load validated Building configuration (SimulationConfig JSON)
+    custom_config: dict | None = None
+    if using_custom_size:
+        num_floors = 20 if args.floors is None else args.floors
+        num_elevators = 3 if args.elevators is None else args.elevators
+        custom_config = Building.create_custom_config(
+            num_floors=num_floors,
+            num_elevators=num_elevators,
+            min_floor=args.min_floor,
+            seed=42 if args.seed is None else args.seed,
+            smart_zoning=not args.no_smart_zoning,
+        )
+        building = Building(custom_config)
+        resolved_config_path: Path | None = None
+    else:
+        resolved_config_path = args.config if args.config is not None else DEFAULT_CONFIG_PATH
+        building = Building.from_json(resolved_config_path)
+
     generator = RequestGenerator(building, seed=args.seed)
 
     # 2. Load existing requests.csv or generate a new deterministic request stream
@@ -193,8 +265,6 @@ def run_simulation_cli(args: argparse.Namespace) -> dict:
         )
 
     if args.generate_only:
-        if args.gui:
-            raise ValueError("--generate-only cannot be combined with --gui.")
         print(
             f"Generated {len(calls)} requests ({args.profile}, seed={generator.seed}) "
             f"-> {args.save_requests}"
@@ -206,16 +276,28 @@ def run_simulation_cli(args: argparse.Namespace) -> dict:
             "seed": generator.seed,
         }
 
-    # 3a. Interactive Tkinter GUI mode (preserves exact time ratio at any speed multiplier)
+    # 3a. Interactive Tkinter GUI mode with explicit config or --floors/--elevators
     if args.gui:
         return launch_gui(
-            config_path=args.config,
+            config_path=resolved_config_path,
+            config_dict=custom_config,
             calls_template=calls,
             dt=args.dt,
             initial_speed=args.speed,
             output_path=args.output,
             mode=args.mode,
             esp32_endpoint=args.esp32_endpoint,
+            setup_defaults={
+                "num_floors": len(building.floors),
+                "min_floor": building.min_floor,
+                "num_elevators": len(building.elevators),
+                "num_calls": len(calls),
+                "duration": args.duration,
+                "profile": args.profile,
+                "speed": args.speed,
+                "seed": building.seed,
+                "smart_zoning": not args.no_smart_zoning,
+            },
         )
 
     # 3b. Headless simulation engine and export contract output.csv

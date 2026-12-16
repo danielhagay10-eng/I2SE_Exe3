@@ -159,6 +159,45 @@ class TestMainCLI(unittest.TestCase):
             self.assertEqual(code_conflict, 1)
             self.assertEqual(code_esp32, 1)
 
+    def test_main_custom_floors_and_elevators_cli(self) -> None:
+        """Runs dynamically generated custom tower via --floors and --elevators CLI flags."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            req_path = tmp / "custom_req.csv"
+            out_path = tmp / "custom_out.csv"
+
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                exit_code = main(
+                    [
+                        "--floors",
+                        "30",
+                        "--elevators",
+                        "4",
+                        "--num-calls",
+                        "12",
+                        "--duration",
+                        "50",
+                        "--save-requests",
+                        str(req_path),
+                        "--output",
+                        str(out_path),
+                    ]
+                )
+
+            self.assertEqual(exit_code, 0)
+            self.assertTrue(out_path.is_file())
+            report = stdout.getvalue()
+            self.assertIn("30 floors", report)
+            self.assertIn("E1, E2, E3, E4", report)
+
+    def test_main_floors_and_config_conflict_returns_error(self) -> None:
+        """Returns exit code 1 cleanly when --config is combined with --floors/--elevators."""
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = main(["--config", str(self.config_path), "--floors", "50", "--elevators", "4"])
+        self.assertEqual(code, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

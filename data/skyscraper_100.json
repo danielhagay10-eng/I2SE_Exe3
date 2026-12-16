@@ -1,0 +1,120 @@
+{
+  "seed": 42,
+  "building": {
+    "name": "Skyline 100 Tower",
+    "address": "100 Innovation Blvd, Tel Aviv",
+    "floors": {
+      "min": 0,
+      "max": 99
+    },
+    "metadata": {
+      "building_type": "office",
+      "lobby_floor": 0,
+      "occupants": 5000,
+      "timezone": "Asia/Jerusalem"
+    },
+    "elevators": [
+      {
+        "id": "E1",
+        "floors": {
+          "min": 0,
+          "max": 49
+        },
+        "initial_floor": 0,
+        "max_weight_kg": 1200,
+        "max_persons": 16,
+        "door_open_s": 1.8,
+        "door_close_s": 2.0,
+        "max_speed_floors_per_s": 2.5,
+        "acceleration_floors_per_s2": 0.8,
+        "boarding_time_s": {
+          "mean": 1.1,
+          "std": 0.25,
+          "min": 0.3
+        }
+      },
+      {
+        "id": "E2",
+        "floors": {
+          "min": 0,
+          "max": 49
+        },
+        "initial_floor": 25,
+        "max_weight_kg": 1200,
+        "max_persons": 16,
+        "door_open_s": 1.8,
+        "door_close_s": 2.0,
+        "max_speed_floors_per_s": 2.5,
+        "acceleration_floors_per_s2": 0.8,
+        "boarding_time_s": {
+          "mean": 1.1,
+          "std": 0.25,
+          "min": 0.3
+        }
+      },
+      {
+        "id": "E3",
+        "floors": [
+          0, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
+          60, 61, 62, 63, 64, 65, 66, 67, 68, 69,
+          70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
+          80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
+          90, 91, 92, 93, 94, 95, 96, 97, 98, 99
+        ],
+        "initial_floor": 0,
+        "max_weight_kg": 1600,
+        "max_persons": 20,
+        "door_open_s": 1.8,
+        "door_close_s": 2.0,
+        "max_speed_floors_per_s": 4.5,
+        "acceleration_floors_per_s2": 1.0,
+        "boarding_time_s": {
+          "mean": 1.0,
+          "std": 0.2,
+          "min": 0.3
+        }
+      },
+      {
+        "id": "E4",
+        "floors": [
+          0, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
+          60, 61, 62, 63, 64, 65, 66, 67, 68, 69,
+          70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
+          80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
+          90, 91, 92, 93, 94, 95, 96, 97, 98, 99
+        ],
+        "initial_floor": 75,
+        "max_weight_kg": 1600,
+        "max_persons": 20,
+        "door_open_s": 1.8,
+        "door_close_s": 2.0,
+        "max_speed_floors_per_s": 4.5,
+        "acceleration_floors_per_s2": 1.0,
+        "boarding_time_s": {
+          "mean": 1.0,
+          "std": 0.2,
+          "min": 0.3
+        }
+      },
+      {
+        "id": "E5",
+        "floors": {
+          "min": 0,
+          "max": 99
+        },
+        "initial_floor": 50,
+        "max_weight_kg": 1400,
+        "max_persons": 18,
+        "door_open_s": 1.8,
+        "door_close_s": 2.0,
+        "max_speed_floors_per_s": 3.5,
+        "acceleration_floors_per_s2": 0.9,
+        "boarding_time_s": {
+          "mean": 1.0,
+          "std": 0.2,
+          "min": 0.3
+        }
+      }
+    ]
+  }
+}

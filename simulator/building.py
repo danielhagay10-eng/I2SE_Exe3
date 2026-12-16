@@ -198,6 +198,155 @@ class Building:
         return dict(raw_metadata)
 
     @classmethod
+    def create_custom_config(
+        cls,
+        num_floors: int,
+        num_elevators: int,
+        *,
+        min_floor: int = 0,
+        seed: int = 42,
+        name: str | None = None,
+        smart_zoning: bool = True,
+        max_persons: int = 12,
+    ) -> dict:
+        """Dynamically generate a contract-valid `SimulationConfig` for any floors & elevators.
+
+        Automatically scales elevator speed/acceleration to the building height and, when
+        `smart_zoning=True` on tall buildings (`num_floors >= 20` and `num_elevators >= 3`),
+        configures realistic low-rise local cars, high-rise express cars, and an all-floors
+        connector car so every `(src, dst)` pair remains serviceable (Contract Rule 6).
+
+        Args:
+            num_floors: Total number of floors in the building (integer `>= 2`).
+            num_elevators: Number of elevators to create (integer `>= 1`).
+            min_floor: Lowest floor index (default `0`; negative values add basement floors).
+            seed: Deterministic random seed (default `42`).
+            name: Optional building name (auto-generated if `None`).
+            smart_zoning: If True and building has >=20 floors & >=3 elevators, creates
+                low-rise local + high-rise express + connector elevators. Otherwise every
+                elevator serves all floors.
+            max_persons: Passenger capacity per elevator (integer `>= 1`, default `12`).
+
+        Returns:
+            A strictly valid `SimulationConfig` dictionary ready for `Building(config)`.
+
+        Raises:
+            ValueError: If `num_floors < 2`, `num_elevators < 1`, `max_persons < 1`,
+                or any argument is not an integer.
+        """
+        if not _is_strict_int(num_floors) or num_floors < 2:
+            raise ValueError(
+                f"num_floors must be an integer >= 2, got {num_floors!r}."
+            )
+        if not _is_strict_int(num_elevators) or num_elevators < 1:
+            raise ValueError(
+                f"num_elevators must be an integer >= 1, got {num_elevators!r}."
+            )
+        if not _is_strict_int(min_floor):
+            raise ValueError(f"min_floor must be an integer, got {min_floor!r}.")
+        if not _is_strict_int(seed):
+            raise ValueError(f"seed must be an integer, got {seed!r}.")
+        if not _is_strict_int(max_persons) or max_persons < 1:
+            raise ValueError(
+                f"max_persons must be an integer >= 1, got {max_persons!r}."
+            )
+
+        max_floor = min_floor + num_floors - 1
+        lobby_floor = 0 if (min_floor <= 0 <= max_floor) else min_floor
+        building_name = name or f"Custom Tower ({num_floors}F, {num_elevators}E)"
+
+        # Scale baseline kinematics smoothly with building height
+        base_speed = round(max(1.2, min(4.0, num_floors / 22.0)), 2)
+        base_accel = round(max(0.35, min(1.0, base_speed * 0.28)), 2)
+
+        use_zones = smart_zoning and num_elevators >= 3 and num_floors >= 20
+        mid_floor = min_floor + (num_floors // 2)
+
+        elevators_cfg: list[dict] = []
+        for idx in range(num_elevators):
+            el_id = f"E{idx + 1}"
+            speed = base_speed
+            accel = base_accel
+
+            if use_zones:
+                if idx == num_elevators - 1:
+                    # Universal connector serving all floors (guarantees cross-zone serviceability)
+                    el_floors: dict | list = {"min": min_floor, "max": max_floor}
+                    init_floor = mid_floor
+                else:
+                    zone_slots = num_elevators - 1
+                    low_count = (zone_slots + 1) // 2
+                    if idx < low_count:
+                        # Low-rise local zone (always includes lobby_floor)
+                        low_max = max(mid_floor - 1, lobby_floor + 1)
+                        el_floors = {"min": min_floor, "max": low_max}
+                        span = low_max - min_floor
+                        init_floor = (
+                            lobby_floor
+                            if idx == 0
+                            else min_floor + int((idx / low_count) * span)
+                        )
+                    else:
+                        # High-rise express zone (lobby + upper half, faster speed)
+                        high_idx = idx - low_count
+                        high_count = zone_slots - low_count
+                        express_set = sorted(
+                            {lobby_floor} | set(range(mid_floor, max_floor + 1))
+                        )
+                        el_floors = express_set
+                        speed = round(min(5.0, base_speed * 1.25), 2)
+                        accel = round(min(1.2, base_accel * 1.15), 2)
+                        init_floor = (
+                            lobby_floor
+                            if high_idx == 0
+                            else mid_floor
+                            + int((high_idx / max(1, high_count)) * (max_floor - mid_floor))
+                        )
+            else:
+                # All elevators serve every floor, spaced evenly across the building
+                el_floors = {"min": min_floor, "max": max_floor}
+                if idx == 0:
+                    init_floor = lobby_floor
+                else:
+                    init_floor = min_floor + int(
+                        (idx / num_elevators) * (num_floors - 1)
+                    )
+
+            elevators_cfg.append(
+                {
+                    "id": el_id,
+                    "floors": el_floors,
+                    "initial_floor": init_floor,
+                    "max_weight_kg": max_persons * 80,
+                    "max_persons": max_persons,
+                    "door_open_s": 1.8,
+                    "door_close_s": 2.0,
+                    "max_speed_floors_per_s": speed,
+                    "acceleration_floors_per_s2": accel,
+                    "boarding_time_s": {
+                        "mean": 1.0,
+                        "std": 0.2,
+                        "min": 0.3,
+                    },
+                }
+            )
+
+        return {
+            "seed": seed,
+            "building": {
+                "name": building_name,
+                "floors": {"min": min_floor, "max": max_floor},
+                "metadata": {
+                    "building_type": "office",
+                    "lobby_floor": lobby_floor,
+                    "occupants": num_floors * 50,
+                    "timezone": "Asia/Jerusalem",
+                },
+                "elevators": elevators_cfg,
+            },
+        }
+
+    @classmethod
     def from_json(cls, json_path: str | Path) -> Building:
         """Load and validate a Building from a `SimulationConfig` JSON file.
 

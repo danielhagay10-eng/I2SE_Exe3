@@ -1,8 +1,11 @@
 import unittest
+from pathlib import Path
 
 from simulator.allocator import ElevatorAllocator
 from simulator.building import Building
 from simulator.call import Call
+from simulator.request_generator import RequestGenerator
+from simulator.simulation_engine import SimulationEngine
 
 
 def _make_elevator_dict(
@@ -202,6 +205,73 @@ class TestElevatorAllocator(unittest.TestCase):
         self.assertEqual(call.to_response_dict(), {"request_id": "R42", "elevator_id": "E1"})
         self.assertIn(call, building.get_elevator("E1").active_calls)
         self.assertEqual(building.get_elevator("E1").stop_queue, [0, 7])
+
+    def test_look_resequencing_eliminates_zigzags(self) -> None:
+        """LOOK sweep re-sequences multiple same-direction calls into a clean monotonic sweep."""
+        building = _make_building(
+            [_make_elevator_dict("E1", {"min": 0, "max": 80}, initial_floor=0)], 0, 80
+        )
+        e1 = building.get_elevator("E1")
+        e1.add_call(Call("R1", 0.0, 10, 40))
+        e1.add_call(Call("R2", 0.0, 30, 60))
+
+        allocator = ElevatorAllocator(mode="LOCAL")
+        _, optimal_queue = allocator.compute_marginal_cost(e1, Call("R3", 0.0, 20, 50))
+        self.assertEqual(optimal_queue, [10, 20, 30, 40, 50, 60])
+
+    def test_motion_consistency_avoids_midflight_reversal(self) -> None:
+        """Does not place a stop behind an elevator currently moving UP with onboard passengers."""
+        building = _make_building(
+            [_make_elevator_dict("E1", {"min": 0, "max": 20}, initial_floor=0)], 0, 20
+        )
+        e1 = building.get_elevator("E1")
+        onboard_call = Call("R1", 0.0, 0, 12)
+        e1.add_call(onboard_call)
+        # Simulate E1 moving UP past floor 5 with R1 onboard heading to floor 12
+        onboard_call.pickup_time = 1.5
+        e1.persons = 1
+        e1.current_floor = 5.0
+        e1.last_passed_floor = 5
+        e1.state = "UP"
+        e1.stop_queue = [12]
+
+        allocator = ElevatorAllocator(mode="LOCAL")
+        _, optimal_queue = allocator.compute_marginal_cost(e1, Call("R2", 6.0, 2, 0))
+        # First stop must remain ahead (>= 5.0), finishing 12 before reversing to 2 -> 0
+        self.assertEqual(optimal_queue[0], 12)
+        self.assertEqual(optimal_queue, [12, 2, 0])
+
+    def test_zone_specialization_protects_connector_elevator(self) -> None:
+        """Prefers specialized express/local car over a broad all-floor connector when costs tie."""
+        building = _make_building(
+            [
+                _make_elevator_dict("E_all", {"min": 0, "max": 99}, initial_floor=0, max_speed=3.5),
+                _make_elevator_dict(
+                    "E_express", [0] + list(range(50, 100)), initial_floor=0, max_speed=3.5
+                ),
+            ],
+            0,
+            99,
+        )
+        allocator = ElevatorAllocator(mode="LOCAL")
+        chosen = allocator.allocate(building, Call("R1", 0.0, 0, 80))
+        self.assertEqual(chosen, "E_express")
+
+    def test_skyscraper_100_end_to_end_all_calls_served(self) -> None:
+        """Loads data/skyscraper_100.json (100 floors, 5 elevators) and serves 40 UP_PEAK calls."""
+        cfg_path = Path(__file__).resolve().parent.parent / "data" / "skyscraper_100.json"
+        building = Building.from_json(cfg_path)
+        self.assertEqual(len(building.floors), 100)
+        self.assertEqual(len(building.elevators), 5)
+
+        calls = RequestGenerator(building).generate(num_calls=40, duration=120.0, profile="UP_PEAK")
+        engine = SimulationEngine(building, ElevatorAllocator(mode="LOCAL"), calls, dt=0.1)
+        metrics = engine.run()
+
+        self.assertEqual(metrics["completed_requests"], 40)
+        for rec in engine.output_records:
+            el = building.get_elevator(rec["elevator_id"])
+            self.assertTrue(el.can_serve(rec["src"]) and el.can_serve(rec["dst"]))
 
 
 if __name__ == "__main__":

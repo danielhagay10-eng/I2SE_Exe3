@@ -16,6 +16,8 @@ Architecture:
 
 from __future__ import annotations
 
+import copy
+import json
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +26,7 @@ from typing import Callable
 from simulator.allocator import ElevatorAllocator
 from simulator.building import Building
 from simulator.call import Call, _is_strict_number
+from simulator.request_generator import RequestGenerator
 from simulator.simulation_engine import SimulationEngine
 
 
@@ -321,6 +324,8 @@ class ElevatorVisualizerGUI:
         self,
         controller: PlaybackController,
         output_path: Path | None = None,
+        on_reconfigure: Callable[[dict], PlaybackController] | None = None,
+        initial_setup_defaults: dict | None = None,
     ) -> None:
         """Construct the Tkinter window bound to `controller`.
 
@@ -328,6 +333,10 @@ class ElevatorVisualizerGUI:
             controller: `PlaybackController` owning the active `SimulationEngine`.
             output_path: Default destination path when clicking `Export output.csv`
                 (or auto-exporting upon completion).
+            on_reconfigure: Optional callback taking a setup result dict from
+                `prompt_simulation_setup` and returning a new `PlaybackController` so the
+                user can change floors/elevators live via the "⚙ שנה בניין" button.
+            initial_setup_defaults: Optional defaults dict pre-filling the reconfigure dialog.
         """
         import tkinter as tk
         from tkinter import filedialog, messagebox, ttk
@@ -339,6 +348,8 @@ class ElevatorVisualizerGUI:
 
         self.controller = controller
         self.output_path = output_path or (Path("output") / "output.csv")
+        self._on_reconfigure = on_reconfigure
+        self._setup_defaults: dict = dict(initial_setup_defaults or {})
         self._last_frame_perf: float | None = None
         self._logged_event_count: int = 0
         self._auto_exported: bool = False
@@ -364,17 +375,28 @@ class ElevatorVisualizerGUI:
         header = tk.Frame(self.root, bg=self.BG_PANEL, padx=16, pady=8)
         header.pack(fill=tk.X)
 
-        title_lbl = tk.Label(
+        self.title_lbl = tk.Label(
             header,
-            text=(
-                f"בניין: {building.name}  |  קומות: {building.min_floor}..{building.max_floor} "
-                f"({len(building.floors)})  |  מעליות: {len(building.elevators)}  |  Seed: {building.seed}"
-            ),
+            text=self._format_header_title(building),
             bg=self.BG_PANEL,
             fg=self.TEXT_PRIMARY,
             font=("Segoe UI", 12, "bold"),
         )
-        title_lbl.pack(side=tk.LEFT)
+        self.title_lbl.pack(side=tk.LEFT)
+
+        if self._on_reconfigure is not None:
+            tk.Button(
+                header,
+                text="⚙ שנה בניין / מעליות",
+                command=self._on_reconfigure_clicked,
+                bg="#4f46e5",
+                fg=self.TEXT_PRIMARY,
+                font=("Segoe UI", 9, "bold"),
+                relief=tk.FLAT,
+                padx=10,
+                pady=3,
+                cursor="hand2",
+            ).pack(side=tk.LEFT, padx=(14, 0))
 
         self.status_label = tk.Label(
             header,
@@ -432,17 +454,31 @@ class ElevatorVisualizerGUI:
         body = tk.Frame(self.root, bg=self.BG_SKY, padx=12, pady=10)
         body.pack(fill=tk.BOTH, expand=True)
 
-        # Left: Building Canvas + Legend
+        # Left: Building Canvas (with vertical scrollbar for tall 100-floor skyscrapers) + Legend
         canvas_frame = tk.Frame(
             body, bg=self.BG_PANEL, highlightbackground=self.BORDER, highlightthickness=1
         )
         canvas_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 12))
 
+        canvas_scroll_row = tk.Frame(canvas_frame, bg=self.BG_SKY)
+        canvas_scroll_row.pack(fill=tk.BOTH, expand=True, padx=6, pady=(6, 2))
+
+        self.canvas_scrollbar = tk.Scrollbar(canvas_scroll_row, orient=tk.VERTICAL)
+        self.canvas_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+
         self.canvas = tk.Canvas(
-            canvas_frame, bg=self.BG_SKY, highlightthickness=0
+            canvas_scroll_row,
+            bg=self.BG_SKY,
+            highlightthickness=0,
+            yscrollcommand=self.canvas_scrollbar.set,
         )
-        self.canvas.pack(fill=tk.BOTH, expand=True, padx=6, pady=(6, 2))
+        self.canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.canvas_scrollbar.configure(command=self.canvas.yview)
         self.canvas.bind("<Configure>", lambda _e: self._render_canvas())
+        self.canvas.bind(
+            "<MouseWheel>",
+            lambda e: self.canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"),
+        )
 
         # Color Legend Strip at bottom of building view
         legend = tk.Frame(canvas_frame, bg=self.BG_PANEL, padx=10, pady=5)
@@ -624,10 +660,21 @@ class ElevatorVisualizerGUI:
             fg=self.TEXT_PRIMARY, font=("Segoe UI", 10, "bold"),
         ).pack(anchor=tk.E, pady=(0, 5))
 
+        self._elevator_cards_container = tk.Frame(panel, bg=self.BG_PANEL)
+        self._elevator_cards_container.pack(fill=tk.X)
         self.elevator_labels: dict[str, tk.Label] = {}
+        self._rebuild_elevator_cards()
+
+    def _rebuild_elevator_cards(self) -> None:
+        """Rebuild the per-elevator status card labels (called at startup and on reconfigure)."""
+        tk = self._tk
+        for child in self._elevator_cards_container.winfo_children():
+            child.destroy()
+        self.elevator_labels.clear()
+
         for elevator in self.controller.engine.building.elevators:
             lbl = tk.Label(
-                panel,
+                self._elevator_cards_container,
                 text="",
                 bg=self.BG_CARD,
                 fg=self.TEXT_PRIMARY,
@@ -639,6 +686,49 @@ class ElevatorVisualizerGUI:
             )
             lbl.pack(fill=tk.X, pady=2)
             self.elevator_labels[elevator.elevator_id] = lbl
+
+    @staticmethod
+    def _format_header_title(building: Building) -> str:
+        """Format the header summary line for `building`."""
+        return (
+            f"בניין: {building.name}  |  קומות: {building.min_floor}..{building.max_floor} "
+            f"({len(building.floors)})  |  מעליות: {len(building.elevators)}  |  Seed: {building.seed}"
+        )
+
+    def _on_reconfigure_clicked(self) -> None:
+        """Open the Hebrew building setup dialog to change floors/elevators live."""
+        if self._on_reconfigure is None:
+            return
+
+        tk = self._tk
+        self.controller.pause()
+        self._last_frame_perf = None
+
+        setup = prompt_simulation_setup(
+            parent=self.root,
+            defaults=self._setup_defaults,
+        )
+        if setup is None:
+            return
+
+        self._setup_defaults.update(setup)
+        self.controller = self._on_reconfigure(setup)
+        self._logged_event_count = 0
+        self._auto_exported = False
+
+        # Sync window title, header, speed slider, elevator cards, and event log
+        building = self.controller.engine.building
+        self.root.title(f"סימולטור מעליות חכם — {building.name}")
+        self.title_lbl.configure(text=self._format_header_title(building))
+        self.speed_var.set(self.controller.speed_multiplier)
+        self.speed_label.configure(
+            text=f"מהירות: {self.controller.speed_multiplier:g}x"
+        )
+        self._rebuild_elevator_cards()
+        self.event_text.configure(state=tk.NORMAL)
+        self.event_text.delete("1.0", tk.END)
+        self.event_text.configure(state=tk.DISABLED)
+        self._render_all()
 
     def _build_event_log_panel(self, parent) -> None:
         """Build the scrolling chronological event log (ASSIGN / PICKUP / DROPOFF)."""
@@ -826,7 +916,7 @@ class ElevatorVisualizerGUI:
         canvas.delete("all")
 
         width = max(canvas.winfo_width(), 520)
-        height = max(canvas.winfo_height(), 460)
+        viewport_h = max(canvas.winfo_height(), 460)
 
         engine = self.controller.engine
         building = engine.building
@@ -836,9 +926,15 @@ class ElevatorVisualizerGUI:
         elevators = building.elevators
         lobby_floor = building.metadata.get("lobby_floor", 0 if 0 in building.floors else min_f)
 
-        # Building geometry inside the sky canvas
+        # Building geometry inside the sky canvas: enforce a minimum readable floor height
+        # so 100-floor skyscrapers scroll smoothly instead of squishing floors together.
         roof_h = 46
         ground_h = 20
+        min_floor_px = 22.0
+        min_required_h = int(roof_h + 8 + num_floors * min_floor_px + ground_h)
+        height = max(viewport_h, min_required_h)
+        canvas.configure(scrollregion=(0, 0, width, height))
+
         bldg_left = 68
         bldg_right = width - 18
         bldg_top = roof_h + 8
@@ -1142,44 +1238,411 @@ class ElevatorVisualizerGUI:
         self.root.mainloop()
 
 
+def prompt_simulation_setup(
+    parent=None,
+    defaults: dict | None = None,
+) -> dict | None:
+    """Display a Hebrew Tkinter startup dialog asking for floors, elevators, calls, and profile.
+
+    Lets the user either specify custom building dimensions (e.g., 100 floors & 5 elevators)
+    or load an existing contract JSON file (`data/building_config.json`, `data/skyscraper_100.json`,
+    etc.).
+
+    Args:
+        parent: Optional parent `tk.Tk` window (creates a modal `Toplevel` if provided,
+            otherwise creates a standalone startup `Tk` window).
+        defaults: Optional dictionary of initial form values (`num_floors`, `min_floor`,
+            `num_elevators`, `max_persons`, `num_calls`, `duration`, `profile`, `speed`,
+            `seed`, `smart_zoning`).
+
+    Returns:
+        Dictionary with keys `config` (valid `SimulationConfig` dict), `num_calls`, `duration`,
+        `profile`, `speed`, `num_floors`, `min_floor`, `num_elevators`, `max_persons`, `seed`,
+        `smart_zoning`, or `None` if the user closed/canceled the dialog.
+    """
+    import tkinter as tk
+    from tkinter import filedialog, messagebox
+
+    d = defaults or {}
+    standalone = parent is None
+    win = tk.Tk() if standalone else tk.Toplevel(parent)
+    win.title("הגדרת סימולציית מעליות חכמה")
+    win.configure(bg="#0f172a")
+    win.resizable(False, False)
+    if not standalone:
+        win.transient(parent)
+        win.grab_set()
+
+    result: dict | None = None
+    loaded_json_config: dict | None = None
+
+    # Form variables
+    floors_var = tk.StringVar(value=str(d.get("num_floors", 20)))
+    min_floor_var = tk.StringVar(value=str(d.get("min_floor", 0)))
+    elevators_var = tk.StringVar(value=str(d.get("num_elevators", 3)))
+    capacity_var = tk.StringVar(value=str(d.get("max_persons", 12)))
+    calls_var = tk.StringVar(value=str(d.get("num_calls", 50)))
+    duration_var = tk.StringVar(value=str(d.get("duration", 300)))
+    profile_var = tk.StringVar(value=str(d.get("profile", "UP_PEAK")))
+    speed_var = tk.StringVar(value=str(d.get("speed", 2.0)))
+    seed_var = tk.StringVar(value=str(d.get("seed", 42)))
+    zoning_var = tk.BooleanVar(value=bool(d.get("smart_zoning", True)))
+    json_status_var = tk.StringVar(value="מצב נוכחי: בניין מותאם אישית")
+
+    outer = tk.Frame(win, bg="#0f172a", padx=20, pady=16)
+    outer.pack(fill=tk.BOTH, expand=True)
+
+    tk.Label(
+        outer,
+        text="הגדרת הבניין והסימולציה",
+        bg="#0f172a",
+        fg="#f8fafc",
+        font=("Segoe UI", 14, "bold"),
+    ).pack(anchor=tk.E, pady=(0, 4))
+
+    tk.Label(
+        outer,
+        text="בחר כמה קומות וכמה מעליות ליצור, או טען קובץ JSON קיים",
+        bg="#0f172a",
+        fg="#94a3b8",
+        font=("Segoe UI", 9),
+    ).pack(anchor=tk.E, pady=(0, 12))
+
+    # --- Quick Presets Row ---
+    presets = tk.Frame(outer, bg="#0f172a")
+    presets.pack(fill=tk.X, pady=(0, 12))
+
+    def apply_preset(nf: int, mf: int, ne: int, nc: int, dur: int, prof: str, spd: float) -> None:
+        nonlocal loaded_json_config
+        loaded_json_config = None
+        floors_var.set(str(nf))
+        min_floor_var.set(str(mf))
+        elevators_var.set(str(ne))
+        calls_var.set(str(nc))
+        duration_var.set(str(dur))
+        profile_var.set(prof)
+        speed_var.set(str(spd))
+        json_status_var.set(f"מצב נוכחי: בניין מותאם ({nf} קומות, {ne} מעליות)")
+
+    def load_json_file() -> None:
+        nonlocal loaded_json_config
+        chosen = filedialog.askopenfilename(
+            parent=win,
+            title="בחר קובץ SimulationConfig JSON",
+            initialdir=str(Path("data")),
+            filetypes=[("JSON files", "*.json"), ("All files", "*.*")],
+        )
+        if not chosen:
+            return
+        try:
+            raw = json.loads(Path(chosen).read_text(encoding="utf-8"))
+            bld = Building(raw)
+        except Exception as exc:
+            messagebox.showerror("שגיאה בטעינת JSON", f"הקובץ אינו תקין לפי החוזה:\n{exc}", parent=win)
+            return
+
+        loaded_json_config = raw
+        floors_var.set(str(len(bld.floors)))
+        min_floor_var.set(str(bld.min_floor))
+        elevators_var.set(str(len(bld.elevators)))
+        seed_var.set(str(bld.seed))
+        json_status_var.set(
+            f"נטען מקובץ: {Path(chosen).name} ({bld.name}: {len(bld.floors)} קומות, {len(bld.elevators)} מעליות)"
+        )
+
+    tk.Button(
+        presets,
+        text="בניין 20 קומות / 3 מעליות",
+        command=lambda: apply_preset(20, 0, 3, 50, 300, "UP_PEAK", 2.0),
+        bg="#1e293b", fg="#e2e8f0", font=("Segoe UI", 8, "bold"),
+        relief=tk.FLAT, padx=8, pady=5, cursor="hand2",
+    ).pack(side=tk.RIGHT, padx=(4, 0))
+
+    tk.Button(
+        presets,
+        text="מגדל 100 קומות / 5 מעליות",
+        command=lambda: apply_preset(100, 0, 5, 150, 400, "UP_PEAK", 10.0),
+        bg="#1e293b", fg="#38bdf8", font=("Segoe UI", 8, "bold"),
+        relief=tk.FLAT, padx=8, pady=5, cursor="hand2",
+    ).pack(side=tk.RIGHT, padx=4)
+
+    tk.Button(
+        presets,
+        text="📂 טען JSON...",
+        command=load_json_file,
+        bg="#334155", fg="#f8fafc", font=("Segoe UI", 8, "bold"),
+        relief=tk.FLAT, padx=8, pady=5, cursor="hand2",
+    ).pack(side=tk.LEFT)
+
+    # --- Form Fields Card ---
+    form = tk.Frame(outer, bg="#16213e", padx=14, pady=12, highlightbackground="#334155", highlightthickness=1)
+    form.pack(fill=tk.X, pady=(0, 10))
+
+    def clear_loaded_json(*_args) -> None:
+        nonlocal loaded_json_config
+        if loaded_json_config is not None:
+            loaded_json_config = None
+            json_status_var.set("מצב נוכחי: בניין מותאם אישית")
+
+    fields_spec = [
+        ("מספר קומות בבניין (2–200):", floors_var, True),
+        ("קומת מינימום (למשל 0 או -2 למרתף):", min_floor_var, True),
+        ("מספר מעליות (1–20):", elevators_var, True),
+        ("קיבולת נוסעים בכל מעלית:", capacity_var, True),
+        ("מספר קריאות נוסעים להגריל:", calls_var, False),
+        ("טווח זמן הגרלת קריאות (שניות):", duration_var, False),
+        ("מהירות התחלתית (0.25x–50x):", speed_var, False),
+        ("Seed אקראיות (לשחזור זהה):", seed_var, True),
+    ]
+
+    for row_idx, (label_text, var, resets_json) in enumerate(fields_spec):
+        tk.Label(
+            form, text=label_text, bg="#16213e", fg="#e2e8f0",
+            font=("Segoe UI", 9), anchor=tk.E,
+        ).grid(row=row_idx, column=1, sticky="e", padx=(12, 0), pady=4)
+        entry = tk.Entry(
+            form, textvariable=var, width=14, justify="center",
+            bg="#0f172a", fg="#f8fafc", insertbackground="#38bdf8",
+            relief=tk.FLAT, font=("Consolas", 10, "bold"),
+        )
+        entry.grid(row=row_idx, column=0, sticky="w", pady=4)
+        if resets_json:
+            entry.bind("<KeyRelease>", clear_loaded_json)
+
+    # Profile selector row
+    prof_row = len(fields_spec)
+    tk.Label(
+        form, text="פרופיל תנועה:", bg="#16213e", fg="#e2e8f0",
+        font=("Segoe UI", 9), anchor=tk.E,
+    ).grid(row=prof_row, column=1, sticky="e", padx=(12, 0), pady=4)
+    prof_menu = tk.OptionMenu(form, profile_var, "UP_PEAK", "UNIFORM", "DOWN_PEAK")
+    prof_menu.configure(
+        bg="#0f172a", fg="#38bdf8", activebackground="#1e293b", activeforeground="#f8fafc",
+        highlightthickness=0, relief=tk.FLAT, font=("Consolas", 9, "bold"), width=11,
+    )
+    prof_menu.grid(row=prof_row, column=0, sticky="w", pady=4)
+
+    # Smart zoning checkbox
+    tk.Checkbutton(
+        form,
+        text="חלוקה חכמה למעליות מקומיות + אקספרס (בבניינים עם 20+ קומות ו-3+ מעליות)",
+        variable=zoning_var,
+        command=clear_loaded_json,
+        bg="#16213e",
+        fg="#cbd5e1",
+        selectcolor="#0f172a",
+        activebackground="#16213e",
+        activeforeground="#f8fafc",
+        font=("Segoe UI", 8),
+    ).grid(row=prof_row + 1, column=0, columnspan=2, sticky="e", pady=(8, 2))
+
+    tk.Label(
+        outer,
+        textvariable=json_status_var,
+        bg="#0f172a",
+        fg="#38bdf8",
+        font=("Segoe UI", 8, "bold"),
+    ).pack(anchor=tk.E, pady=(0, 10))
+
+    # --- Action Buttons ---
+    def on_start() -> None:
+        nonlocal result
+        try:
+            nf = int(floors_var.get().strip())
+            mf = int(min_floor_var.get().strip())
+            ne = int(elevators_var.get().strip())
+            cap = int(capacity_var.get().strip())
+            nc = int(calls_var.get().strip())
+            dur = float(duration_var.get().strip())
+            spd = float(speed_var.get().strip())
+            sd = int(seed_var.get().strip())
+            prof = profile_var.get().strip()
+
+            if not (2 <= nf <= 200):
+                raise ValueError("מספר הקומות חייב להיות בין 2 ל-200.")
+            if not (1 <= ne <= 20):
+                raise ValueError("מספר המעליות חייב להיות בין 1 ל-20.")
+            if cap < 1:
+                raise ValueError("קיבולת המעלית חייבת להיות לפחות 1.")
+            if nc < 0 or dur < 0:
+                raise ValueError("מספר הקריאות ומשך הזמן חייבים להיות אי-שליליים.")
+            if not (PlaybackController.MIN_SPEED <= spd <= PlaybackController.MAX_SPEED):
+                raise ValueError(
+                    f"המהירות חייבת להיות בין {PlaybackController.MIN_SPEED} ל-{PlaybackController.MAX_SPEED}."
+                )
+
+            if loaded_json_config is not None:
+                sim_cfg = copy.deepcopy(loaded_json_config)
+            else:
+                sim_cfg = Building.create_custom_config(
+                    num_floors=nf,
+                    num_elevators=ne,
+                    min_floor=mf,
+                    seed=sd,
+                    smart_zoning=zoning_var.get(),
+                    max_persons=cap,
+                )
+            # Validate full contract compliance before closing dialog
+            Building(sim_cfg)
+        except Exception as exc:
+            messagebox.showerror("קלט לא תקין", str(exc), parent=win)
+            return
+
+        result = {
+            "config": sim_cfg,
+            "num_floors": nf,
+            "min_floor": mf,
+            "num_elevators": ne,
+            "max_persons": cap,
+            "num_calls": nc,
+            "duration": dur,
+            "profile": prof,
+            "speed": spd,
+            "seed": sd,
+            "smart_zoning": zoning_var.get(),
+        }
+        win.destroy()
+
+    btn_bar = tk.Frame(outer, bg="#0f172a")
+    btn_bar.pack(fill=tk.X)
+
+    tk.Button(
+        btn_bar,
+        text="▶ הפעל סימולציה",
+        command=on_start,
+        bg="#10b981",
+        fg="#042f2e",
+        font=("Segoe UI", 11, "bold"),
+        relief=tk.FLAT,
+        padx=18,
+        pady=8,
+        cursor="hand2",
+    ).pack(side=tk.RIGHT, expand=True, fill=tk.X, padx=(6, 0))
+
+    tk.Button(
+        btn_bar,
+        text="ביטול",
+        command=win.destroy,
+        bg="#334155",
+        fg="#f8fafc",
+        font=("Segoe UI", 10),
+        relief=tk.FLAT,
+        padx=14,
+        pady=8,
+        cursor="hand2",
+    ).pack(side=tk.LEFT)
+
+    win.bind("<Return>", lambda _e: on_start())
+    win.bind("<Escape>", lambda _e: win.destroy())
+
+    if standalone:
+        win.mainloop()
+    else:
+        win.wait_window()
+
+    return result
+
+
 def launch_gui(
-    config_path: str | Path,
-    calls_template: list[Call],
+    config_path: str | Path | None = None,
+    calls_template: list[Call] | None = None,
     dt: float = 0.1,
     initial_speed: float = 1.0,
     output_path: str | Path | None = None,
     mode: str = "LOCAL",
     esp32_endpoint: str | None = None,
+    *,
+    config_dict: dict | None = None,
+    prompt_on_start: bool = False,
+    setup_defaults: dict | None = None,
 ) -> dict:
     """Launch the interactive Tkinter visualizer and return final simulation metrics on close.
 
-    Builds a fresh `Building`, `Call` list copy, `ElevatorAllocator`, and `SimulationEngine`
-    on each start/reset so the user can replay deterministically as many times as desired.
+    Supports three launch styles:
+        1. `prompt_on_start=True`: Opens the Hebrew setup dialog first so the user picks
+           how many floors, elevators, calls, and traffic profile they want.
+        2. `config_dict=...`: Starts directly with an in-memory `SimulationConfig` dict
+           (e.g., from `--floors 100 --elevators 5`).
+        3. `config_path=...`: Starts directly from a `SimulationConfig` JSON file.
 
-    Args:
-        config_path: Path to the `SimulationConfig` JSON file.
-        calls_template: Template list of `Call` objects to simulate.
-        dt: Fixed virtual simulation time step in seconds.
-        initial_speed: Starting playback speed multiplier (preserves exact time ratio).
-        output_path: Destination path for `output.csv` export.
-        mode: Allocator mode (`"LOCAL"` or `"ESP32"`).
-        esp32_endpoint: Optional ESP32 endpoint.
+    In all modes, the user can click `"⚙ שנה בניין / מעליות"` inside the visualizer at any
+    time to change floors/elevators live.
 
     Returns:
-        Final metrics dictionary from `controller.engine.get_metrics()` when the window closes.
+        Final metrics dictionary from `controller.engine.get_metrics()` when the window closes
+        (or `{}` if the user canceled the startup dialog).
     """
-    cfg_path = Path(config_path)
     out_path = Path(output_path) if output_path is not None else Path("output") / "output.csv"
+    defaults = dict(setup_defaults or {})
+    defaults.setdefault("speed", initial_speed)
 
-    def make_engine() -> SimulationEngine:
-        building = Building.from_json(cfg_path)
-        fresh_calls = [
-            Call(c.request_id, c.time_s, c.src, c.dst) for c in calls_template
-        ]
-        allocator = ElevatorAllocator(mode=mode, esp32_endpoint=esp32_endpoint)
-        return SimulationEngine(building=building, allocator=allocator, calls=fresh_calls, dt=dt)
+    active_config: dict
+    active_calls: list[Call]
+    active_speed = initial_speed
 
-    controller = PlaybackController(engine_factory=make_engine, initial_speed=initial_speed)
-    app = ElevatorVisualizerGUI(controller=controller, output_path=out_path)
+    if prompt_on_start:
+        setup = prompt_simulation_setup(parent=None, defaults=defaults)
+        if setup is None:
+            return {}
+        active_config = setup["config"]
+        defaults.update(setup)
+        active_speed = setup["speed"]
+        preview_building = Building(active_config)
+        active_calls = RequestGenerator(preview_building).generate(
+            num_calls=setup["num_calls"],
+            duration=setup["duration"],
+            profile=setup["profile"],
+        )
+    else:
+        if config_dict is not None:
+            active_config = copy.deepcopy(config_dict)
+        elif config_path is not None:
+            active_config = json.loads(Path(config_path).read_text(encoding="utf-8"))
+        else:
+            raise ValueError("Either config_dict, config_path, or prompt_on_start=True is required.")
+
+        preview_building = Building(active_config)
+        defaults.setdefault("num_floors", len(preview_building.floors))
+        defaults.setdefault("min_floor", preview_building.min_floor)
+        defaults.setdefault("num_elevators", len(preview_building.elevators))
+        defaults.setdefault("seed", preview_building.seed)
+        if calls_template is not None:
+            active_calls = [Call(c.request_id, c.time_s, c.src, c.dst) for c in calls_template]
+            defaults.setdefault("num_calls", len(active_calls))
+        else:
+            active_calls = RequestGenerator(preview_building).generate(
+                num_calls=int(defaults.get("num_calls", 50)),
+                duration=float(defaults.get("duration", 300.0)),
+                profile=str(defaults.get("profile", "UNIFORM")),
+            )
+
+    def build_controller(sim_cfg: dict, calls_src: list[Call], spd: float) -> PlaybackController:
+        frozen_cfg = copy.deepcopy(sim_cfg)
+        frozen_calls = [Call(c.request_id, c.time_s, c.src, c.dst) for c in calls_src]
+
+        def make_engine() -> SimulationEngine:
+            building = Building(copy.deepcopy(frozen_cfg))
+            fresh_calls = [Call(c.request_id, c.time_s, c.src, c.dst) for c in frozen_calls]
+            allocator = ElevatorAllocator(mode=mode, esp32_endpoint=esp32_endpoint)
+            return SimulationEngine(building=building, allocator=allocator, calls=fresh_calls, dt=dt)
+
+        return PlaybackController(engine_factory=make_engine, initial_speed=spd)
+
+    def reconfigure_from_dialog(setup: dict) -> PlaybackController:
+        bld = Building(setup["config"])
+        new_calls = RequestGenerator(bld).generate(
+            num_calls=setup["num_calls"],
+            duration=setup["duration"],
+            profile=setup["profile"],
+        )
+        return build_controller(setup["config"], new_calls, setup["speed"])
+
+    controller = build_controller(active_config, active_calls, active_speed)
+    app = ElevatorVisualizerGUI(
+        controller=controller,
+        output_path=out_path,
+        on_reconfigure=reconfigure_from_dialog,
+        initial_setup_defaults=defaults,
+    )
     app.run()
-    return controller.engine.get_metrics()
+    return app.controller.engine.get_metrics()

@@ -126,7 +126,7 @@ class TestPlaybackControllerAndGUI(unittest.TestCase):
 
     def test_waiting_calls_by_floor_updates_during_playback(self) -> None:
         """Tracks waiting passengers on src between ASSIGN and PICKUP for live canvas rendering."""
-        calls = [Call("R1", 0.0, 0, 10)]
+        calls = [Call("R1", 0.0, 0, 5)]
         ctrl = PlaybackController(self._make_engine_factory(calls, dt=0.1), initial_speed=1.0)
 
         # After 1 tick (t=0.1): R1 is assigned at floor 0, doors still opening -> waiting on floor 0
