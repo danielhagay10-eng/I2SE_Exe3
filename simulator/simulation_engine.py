@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import math
 import random
 from pathlib import Path
 from typing import Callable
@@ -87,6 +88,8 @@ class SimulationEngine:
 
         # Deterministic RNG seeded from SimulationConfig.seed for boarding/exiting times
         self._rng: random.Random = random.Random(building.seed)
+        # Queue of calls not yet dispatched (maintained sorted by (time_s, request_id))
+        self._pending_calls: list[Call] = list(self.calls)
         # Tracks all calls including any re-issued calls caused by full elevators
         self._all_calls: list[Call] = list(self.calls)
         self._used_request_ids: set[str] = set(seen_ids)
@@ -99,6 +102,22 @@ class SimulationEngine:
             for e in self.building.elevators
         )
 
+    def is_finished(self) -> bool:
+        """Return True when all requests have been served and all elevators are IDLE."""
+        return not self._pending_calls and self._all_elevators_idle()
+
+    def get_waiting_calls_by_floor(self) -> dict[int, list[Call]]:
+        """Return currently assigned passengers waiting on each floor (not yet picked up).
+
+        Useful for live GUI visualization of waiting queues on every floor.
+        """
+        waiting: dict[int, list[Call]] = {}
+        for elevator in self.building.elevators:
+            for call in elevator.active_calls:
+                if call.pickup_time is None:
+                    waiting.setdefault(call.src, []).append(call)
+        return waiting
+
     def _next_reissue_request_id(self, original_id: str) -> str:
         """Generate a unique new `request_id` for a passenger rejected by a full elevator."""
         suffix = 1
@@ -109,8 +128,8 @@ class SimulationEngine:
                 return candidate
             suffix += 1
 
-    def _dispatch_call(self, call: Call) -> None:
-        """Allocate a single incoming `call` and record its contract `ASSIGN` event row.
+    def _dispatch_call(self, call: Call) -> dict:
+        """Allocate a single incoming `call`, record its contract `ASSIGN` row, and return it.
 
         Per Contract Section 12, the `ASSIGN` event records `time_s = call.time_s` and
         `floor = call.src`.
@@ -118,17 +137,102 @@ class SimulationEngine:
         elevator_id = self.allocator.allocate(
             self.building, call, current_time=self.current_time
         )
-        self.output_records.append(
-            {
-                "request_id": call.request_id,
-                "time_s": call.time_s,
-                "src": call.src,
-                "dst": call.dst,
-                "elevator_id": elevator_id,
-                "event": "ASSIGN",
-                "floor": call.src,
-            }
-        )
+        record = {
+            "request_id": call.request_id,
+            "time_s": call.time_s,
+            "src": call.src,
+            "dst": call.dst,
+            "elevator_id": elevator_id,
+            "event": "ASSIGN",
+            "floor": call.src,
+        }
+        self.output_records.append(record)
+        return record
+
+    def step_once(
+        self,
+        on_tick: Callable[[float, Building], None] | None = None,
+        fast_forward_idle: bool = False,
+    ) -> list[dict]:
+        """Advance the simulation by exactly one virtual time step (`self.dt`).
+
+        Performs:
+            1. Optional fast-forward over empty idle gaps (headless mode only).
+            2. Dispatch of every pending call with `call.time_s <= self.current_time`.
+            3. Optional `on_tick(self.current_time, self.building)` callback.
+            4. Advancing every elevator by `self.dt` using the shared deterministic RNG.
+            5. Handling full-car rejections (Contract Section 9) and advancing `self.current_time`.
+
+        Args:
+            on_tick: Optional callback invoked after dispatching calls for the current tick.
+            fast_forward_idle: If True and all elevators are IDLE before the next pending call,
+                jumps `self.current_time` straight to `next_call.time_s`.
+
+        Returns:
+            List of all `OutputCsvRow` dicts (`ASSIGN`, `DROPOFF`, `PICKUP`) recorded in this tick.
+        """
+        if self.is_finished():
+            return []
+
+        eps = 1e-9
+        emitted: list[dict] = []
+
+        # Fast-forward idle gaps by whole `dt` ticks during headless runs so sparse schedules
+        # finish rapidly while remaining bit-for-bit identical to step-by-step GUI playback.
+        if fast_forward_idle and self._pending_calls and self._all_elevators_idle():
+            next_call_t = self._pending_calls[0].time_s
+            if next_call_t > self.current_time + eps:
+                ticks_to_skip = math.ceil((next_call_t - self.current_time - eps) / self.dt)
+                self.current_time = round(self.current_time + ticks_to_skip * self.dt, 9)
+
+        # 1. Dispatch every call that has arrived by `self.current_time`
+        while self._pending_calls and self._pending_calls[0].time_s <= self.current_time + eps:
+            call = self._pending_calls.pop(0)
+            emitted.append(self._dispatch_call(call))
+
+        # 2. Optional GUI / telemetry callback for the current tick
+        if on_tick is not None:
+            on_tick(self.current_time, self.building)
+
+        # Exit cleanly if nothing remains pending and all elevators are idle
+        if self.is_finished():
+            return emitted
+
+        # 3. Advance all elevators by `self.dt` and collect PICKUP/DROPOFF events
+        tick_events: list[dict] = []
+        next_time = round(self.current_time + self.dt, 9)
+        reissued_calls: list[Call] = []
+
+        for elevator in self.building.elevators:
+            tick_events.extend(
+                elevator.step(self.dt, self.current_time, rng=self._rng)
+            )
+
+            # Contract Section 9: if car arrived full, passenger emits a new Request
+            for rejected in elevator.pop_rejected_calls():
+                new_id = self._next_reissue_request_id(rejected.request_id)
+                new_call = Call(
+                    request_id=new_id,
+                    time_s=next_time,
+                    src=rejected.src,
+                    dst=rejected.dst,
+                )
+                reissued_calls.append(new_call)
+                self._all_calls.append(new_call)
+                self._reissued_count += 1
+
+        # Sort events chronologically within the tick (Timsort preserves DROPOFF before PICKUP)
+        tick_events.sort(key=lambda record: record["time_s"])
+        self.output_records.extend(tick_events)
+        emitted.extend(tick_events)
+
+        if reissued_calls:
+            self._pending_calls.extend(reissued_calls)
+            self._pending_calls.sort(key=lambda c: (c.time_s, c.request_id))
+
+        # 4. Advance virtual simulation clock
+        self.current_time = next_time
+        return emitted
 
     def run(
         self,
@@ -136,17 +240,6 @@ class SimulationEngine:
         max_time_s: float | None = None,
     ) -> dict:
         """Execute the full simulation loop until all requests are served and elevators are IDLE.
-
-        At each simulation step:
-            1. Dispatches all pending calls whose `time_s <= current_time`.
-            2. Invokes the optional `on_tick(current_time, building)` GUI callback.
-            3. Advances every elevator by `self.dt` using the shared deterministic RNG.
-            4. Logs all emitted `DROPOFF` and `PICKUP` events to `self.output_records`.
-            5. Re-issues any full-car rejected passengers as new requests with fresh `request_id`s.
-
-        When running headless (`on_tick is None`) and all elevators are idle with a gap before
-        the next incoming request, the clock fast-forwards directly to that request's `time_s`
-        without affecting determinism.
 
         Args:
             on_tick: Optional callback `on_tick(current_time, building)` invoked each tick.
@@ -156,6 +249,7 @@ class SimulationEngine:
             Summary metrics dictionary produced by `self.get_metrics()`.
 
         Raises:
+            ValueError: If `max_time_s` is negative or non-finite.
             RuntimeError: If `max_time_s` is exceeded before all requests complete.
         """
         if max_time_s is not None and (not _is_strict_number(max_time_s) or max_time_s < 0):
@@ -163,68 +257,16 @@ class SimulationEngine:
                 f"max_time_s must be a non-negative number or None, got {max_time_s!r}."
             )
 
-        pending: list[Call] = list(self.calls)
         eps = 1e-9
+        fast_forward = on_tick is None
 
-        while pending or not self._all_elevators_idle():
+        while not self.is_finished():
             if max_time_s is not None and self.current_time > max_time_s + eps:
                 raise RuntimeError(
                     f"Simulation exceeded max_time_s={max_time_s}s with "
-                    f"{len(pending)} pending calls remaining."
+                    f"{len(self._pending_calls)} pending calls remaining."
                 )
-
-            # Fast-forward idle gaps during headless runs so sparse schedules finish rapidly
-            if on_tick is None and pending and self._all_elevators_idle():
-                next_call_t = pending[0].time_s
-                if next_call_t > self.current_time + eps:
-                    self.current_time = next_call_t
-
-            # 1. Dispatch every call that has arrived by `self.current_time`
-            while pending and pending[0].time_s <= self.current_time + eps:
-                call = pending.pop(0)
-                self._dispatch_call(call)
-
-            # 2. Optional GUI / telemetry callback for the current tick
-            if on_tick is not None:
-                on_tick(self.current_time, self.building)
-
-            # Exit cleanly if nothing remains pending and all elevators are idle
-            if not pending and self._all_elevators_idle():
-                break
-
-            # 3. Advance all elevators by `self.dt` and collect PICKUP/DROPOFF events
-            tick_events: list[dict] = []
-            next_time = round(self.current_time + self.dt, 9)
-            reissued_calls: list[Call] = []
-
-            for elevator in self.building.elevators:
-                tick_events.extend(
-                    elevator.step(self.dt, self.current_time, rng=self._rng)
-                )
-
-                # Contract Section 9: if car arrived full, passenger emits a new Request
-                for rejected in elevator.pop_rejected_calls():
-                    new_id = self._next_reissue_request_id(rejected.request_id)
-                    new_call = Call(
-                        request_id=new_id,
-                        time_s=next_time,
-                        src=rejected.src,
-                        dst=rejected.dst,
-                    )
-                    reissued_calls.append(new_call)
-                    self._all_calls.append(new_call)
-                    self._reissued_count += 1
-
-            # Sort events chronologically within the tick (Timsort preserves DROPOFF before PICKUP)
-            tick_events.sort(key=lambda record: record["time_s"])
-            self.output_records.extend(tick_events)
-
-            if reissued_calls:
-                pending.extend(reissued_calls)
-                pending.sort(key=lambda c: (c.time_s, c.request_id))
-
-            # 4. Advance virtual simulation clock
-            self.current_time = next_time
+            self.step_once(on_tick=on_tick, fast_forward_idle=fast_forward)
 
         return self.get_metrics()
 

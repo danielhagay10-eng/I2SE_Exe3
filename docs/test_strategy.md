@@ -48,6 +48,7 @@ python run_tests.py allocator
 python run_tests.py request_generator
 python run_tests.py simulation_engine
 python run_tests.py main
+python run_tests.py gui
 
 # Run multiple modules at once
 python run_tests.py call elevator
@@ -220,9 +221,26 @@ Covers `main.py` end-to-end CLI workflows (`--config`, `--requests`, `--generate
 
 ---
 
-### 4.8 Planned Modules
+### 4.8 `PlaybackController` & GUI Integration — `tests/test_gui.py` (Implemented — 9 tests)
+
+Covers `simulator/gui.py` (`PlaybackController` exact time-ratio speed scaling, stepping, reset, waiting queues, boarding/exiting transfer animations, Hebrew status formatting) and `--gui` CLI flags in `main.py`.
+
+| Test Case | Category | Description | Expected Behavior |
+| :--- | :--- | :--- | :--- |
+| `test_speed_multiplier_validation` | Validation | Tests valid multipliers in `[0.25, 50.0]` and invalid values (`0`, negative, `>50`, `bool`, `NaN`). | Stores valid floats; raises `ValueError` for invalid multipliers. |
+| `test_advance_real_time_preserves_exact_wall_to_sim_ratio` | Time Ratio | Runs 1.0 real second at `0.5x`, `1.0x`, `5.0x`, and while paused. | Advances virtual time by exact `0.5s`, `1.0s`, `5.0s`, and `0.0s` when paused. |
+| `test_different_playback_speeds_produce_identical_simulation_results` | Invariance / Determinism | Compares headless `run()`, constant `1x`, and dynamic `0.5x -> 10x -> 50x` on `Ariel Tower`. | All three produce bit-for-bit identical `output_records` and `total_system_time_s`. |
+| `test_step_single_and_reset_reproducible` | Controls | Tests `step_single()` (auto-pauses and steps 1 `dt`) and `reset()` back to `t=0.0`. | Clean state transitions and full reset of clock and event logs. |
+| `test_waiting_calls_by_floor_updates_during_playback` | Live Telemetry | Inspects `get_waiting_calls_by_floor()` after `ASSIGN` and after `PICKUP`. | Shows waiting call on `src` before boarding and clears it once picked up. |
+| `test_advance_real_time_negative_raises` | Validation | Passes negative `real_dt_s` to `advance_real_time()`. | Raises `ValueError`. |
+| `test_main_gui_conflict_with_generate_only_returns_error` | CLI Validation | Runs `main(["--gui", "--generate-only"])`. | Returns exit code `1` cleanly. |
+| `test_passenger_transfers_spawn_on_pickup_and_dropoff_and_prune` | Animation / State | Verifies `IN`/`OUT` `PassengerTransfer` entries spawn on `PICKUP`/`DROPOFF`, normalize progress in `[0,1]`, and prune after duration. | Both `"IN"` and `"OUT"` transfers observed; progress bounded cleanly. |
+| `test_describe_event_hebrew_for_all_event_types` | Localization / UI | Calls `describe_event_hebrew()` for `ASSIGN`, `PICKUP`, and `DROPOFF`. | Produces clear Hebrew explanation strings containing elevator/event details. |
+
+---
+
+### 4.9 Planned Modules
 
 | Module | Planned Test File | Status | Focus Areas |
 | :--- | :--- | :--- | :--- |
-| Visualization GUI | `tests/test_gui.py` (optional) | Planned | Replay from `output.csv` / live `on_tick` state rendering. |
 | ESP32 Protocol / HIL | `tests/test_esp32_protocol.py` | Planned (Final Phase) | Mocked WiFi/BLE transport, strict `Request`/`Response`/`ElevatorState` exchange, timeouts & fallback. |

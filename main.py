@@ -1,11 +1,14 @@
 """Command-line entry point for the Smart Elevator Allocation Simulator.
 
-Supports three main workflows aligned with the shared class contract:
-    1. Full end-to-end run (generate requests -> simulate -> export output.csv):
+Supports four main workflows aligned with the shared class contract:
+    1. Full end-to-end headless run (generate requests -> simulate -> export output.csv):
            python main.py
-    2. Run simulator on an existing contract `requests.csv`:
+    2. Interactive real-time GUI visualizer (with exact time-ratio speed control):
+           python main.py --gui
+           python main.py --gui --speed 5 --profile UP_PEAK --num-calls 40
+    3. Run simulator on an existing contract `requests.csv`:
            python main.py --config data/building_config.json --requests path/to/requests.csv --output output/output.csv
-    3. Generate a standalone `requests.csv` file only:
+    4. Generate a standalone `requests.csv` file only:
            python main.py --generate-only --num-calls 100 --duration 600 --profile UP_PEAK --save-requests output/requests.csv
 """
 
@@ -21,6 +24,7 @@ from simulator import (
     RequestGenerator,
     SimulationEngine,
 )
+from simulator.gui import launch_gui
 
 DEFAULT_CONFIG_PATH = Path("data") / "building_config.json"
 DEFAULT_REQUESTS_OUT = Path("output") / "requests.csv"
@@ -103,6 +107,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Generate and save requests.csv without running the simulation.",
     )
+    parser.add_argument(
+        "--gui",
+        action="store_true",
+        help="Launch the interactive Tkinter visualizer instead of running headlessly.",
+    )
+    parser.add_argument(
+        "--speed",
+        type=float,
+        default=1.0,
+        help="Initial GUI playback speed multiplier (0.25 to 50.0, preserves exact time ratio; default: 1.0).",
+    )
     return parser
 
 
@@ -178,6 +193,8 @@ def run_simulation_cli(args: argparse.Namespace) -> dict:
         )
 
     if args.generate_only:
+        if args.gui:
+            raise ValueError("--generate-only cannot be combined with --gui.")
         print(
             f"Generated {len(calls)} requests ({args.profile}, seed={generator.seed}) "
             f"-> {args.save_requests}"
@@ -189,7 +206,19 @@ def run_simulation_cli(args: argparse.Namespace) -> dict:
             "seed": generator.seed,
         }
 
-    # 3. Run the simulation engine and export contract output.csv
+    # 3a. Interactive Tkinter GUI mode (preserves exact time ratio at any speed multiplier)
+    if args.gui:
+        return launch_gui(
+            config_path=args.config,
+            calls_template=calls,
+            dt=args.dt,
+            initial_speed=args.speed,
+            output_path=args.output,
+            mode=args.mode,
+            esp32_endpoint=args.esp32_endpoint,
+        )
+
+    # 3b. Headless simulation engine and export contract output.csv
     allocator = ElevatorAllocator(mode=args.mode, esp32_endpoint=args.esp32_endpoint)
     engine = SimulationEngine(building=building, allocator=allocator, calls=calls, dt=args.dt)
     metrics = engine.run()
