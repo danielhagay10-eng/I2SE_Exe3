@@ -34,11 +34,39 @@ All tests verify strict conformance to the shared class contract (`data/elevator
 * **Living Documentation Rule:** Whenever a new test file or test case is added or updated, update the **Test Inventory** section below in the same step.
 
 ### Running Tests
-```bash
-# Using standard library unittest
-python -m unittest discover -s tests -v
+Use the built-in runner [run_tests.py](../run_tests.py) to run everything in one command or target any module / test case individually:
 
-# Or using pytest (if installed)
+```bash
+# Run ALL tests in one command
+python run_tests.py
+
+# Run a single module's tests
+python run_tests.py call
+python run_tests.py elevator
+python run_tests.py building
+python run_tests.py allocator
+python run_tests.py request_generator
+python run_tests.py simulation_engine
+python run_tests.py main
+
+# Run multiple modules at once
+python run_tests.py call elevator
+
+# Run only tests matching a keyword (or a single dotted test ID)
+python run_tests.py -k capacity
+python run_tests.py test_call.TestCall.test_direction_up
+
+# List all available modules or all tests inside a module
+python run_tests.py --list
+python run_tests.py --list call
+
+# Interactive numbered menu
+python run_tests.py --menu
+```
+
+Standard `unittest` / `pytest` commands also work directly:
+```bash
+python -m unittest discover -s tests -v
 pytest -v
 ```
 
@@ -142,10 +170,59 @@ Covers `simulator/allocator.py` (`"LOCAL"` marginal-cost heuristic + `"ESP32"` d
 
 ---
 
-### 4.5 Planned Modules
+### 4.5 `RequestGenerator` — `tests/test_request_generator.py` (Implemented — 10 tests)
+
+Covers `simulator/request_generator.py` against Contract Section 11 (`requests.csv`) and Section 13 Rule 6.
+
+| Test Case | Category | Description | Expected Behavior |
+| :--- | :--- | :--- | :--- |
+| `test_init_default_and_custom_seed_and_validation` | Validation / Init | Tests default `building.seed`, custom seed override, and invalid `building`/`seed` types. | Stores resolved integer seed; raises `ValueError` on invalid arguments. |
+| `test_generate_uniform_valid_and_sorted` | Happy Path / Contract | Generates 50 `UNIFORM` calls on `data/building_config.json`. | Unique IDs, valid timestamps, `src != dst`, serviceable pairs (Rule 6), sorted by `(time_s, request_id)`. |
+| `test_generate_disjoint_zones_only_serviceable_pairs` | Contract Validation | Generates 80 calls on a building with two disjoint elevator banks (`[0,1,2]` and `[10,11,12]`). | Never generates a call crossing between disjoint banks (Rule 6). |
+| `test_generate_zero_calls_and_zero_duration` | Edge Case / Tie-break | Tests `num_calls=0` and `duration=0.0` (12 simultaneous calls). | Returns `[]` for 0 calls; breaks `time_s == 0.0` ties by `request_id` ascending. |
+| `test_generate_up_peak_and_down_peak_profiles` | Traffic Profiles | Generates 100 `UP_PEAK` and 100 `DOWN_PEAK` calls using `lobby_floor`. | Strong majority leave lobby upward (`UP_PEAK`) or return to lobby from above (`DOWN_PEAK`). |
+| `test_generate_deterministic_by_seed` | Determinism | Compares two generators with seed `42` against seed `43`. | Identical seed produces identical request stream; different seed differs. |
+| `test_generate_invalid_arguments_and_single_floor_building` | Validation | Tests negative `num_calls`/`duration`, unknown profile, and 1-floor building. | Raises `ValueError` for every invalid case. |
+| `test_save_and_load_calls_csv_roundtrip_and_format` | Serialization / CSV | Writes unsorted calls to `requests.csv` and reloads via `load_calls_csv()`. | Exact header `request_id,time_s,src,dst`, sorted rows, exact decimal formatting, lossless round-trip. |
+| `test_save_calls_csv_duplicate_id_raises` | Validation | Attempts to save calls with duplicate `request_id`. | Raises `ValueError`. |
+| `test_load_calls_csv_validation_errors` | Contract Validation | Tests wrong header, wrong columns, invalid numbers, duplicate IDs, and unserviceable `(src, dst)`. | Raises `ValueError` for all malformed/unserviceable files; supports `validate_building=False`. |
+
+---
+
+### 4.6 `SimulationEngine` & End-to-End Integration — `tests/test_simulation_engine.py` (Implemented — 9 tests)
+
+Covers `simulator/simulation_engine.py` and full end-to-end integration against Contract Section 9 (full-car re-requests) and Section 12 (`output.csv` & metrics).
+
+| Test Case | Category | Description | Expected Behavior |
+| :--- | :--- | :--- | :--- |
+| `test_init_validation_and_sorting` | Validation / Init | Sorts input calls by `(time_s, request_id)` and rejects invalid types, `dt <= 0`, or duplicate `request_id`. | Stores sorted calls; raises `ValueError` on invalid inputs. |
+| `test_run_empty_calls` | Edge Case | Runs engine with an empty request list. | Completes immediately with `0` metrics and empty `output_records`. |
+| `test_run_single_call_exact_events_and_metrics` | Physics / Metrics | Runs 1 call (`3.0s: 0 -> 10`) with deterministic kinematics and checks all 3 events + metrics. | `ASSIGN=3.0`, `PICKUP=5.0`, `DROPOFF=17.0`; `wait=2.0`, `ride=12.0`, `total=14.0`. |
+| `test_run_end_to_end_ariel_tower_full_contract_check` | Integration | Runs 30 `UP_PEAK` calls on `data/building_config.json` (`E1` + express `E2`). | All 30 calls complete, all elevators end `IDLE` with `persons == 0`, every row matches `OutputCsvRow` and Rule 8. |
+| `test_run_deterministic_reproducibility` | Determinism | Runs two independent end-to-end simulations with the same `building_config.json` (`seed=42`). | Produces identical `metrics` and `output_records`. |
+| `test_export_output_csv_contract_format` | Serialization / CSV | Exports `output.csv` and verifies exact header, 3 rows/request, chronological timestamps, and metrics consistency. | Exact header `request_id,time_s,src,dst,elevator_id,event,floor`; CSV `DROPOFF - ASSIGN` matches `get_metrics()`. |
+| `test_run_on_tick_callback_invoked` | GUI Hook | Registers an `on_tick(current_time, building)` callback during a simulation run. | Invoked monotonically from `t=0.0` through completion with the active `Building`. |
+| `test_run_full_car_reissues_request_with_new_id` | Capacity / Section 9 | Runs 2 simultaneous calls on a `max_persons=1` elevator. | Rejects overflow passenger and re-issues `R2_retry1` until both passengers complete (`reissued_requests == 1`). |
+| `test_run_max_time_s_guard_raises` | Safety / Validation | Tests `max_time_s < 0` and too-small `max_time_s=1.0`. | Raises `ValueError` for negative bound and `RuntimeError` when exceeded. |
+
+---
+
+### 4.7 `main.py` CLI Entry Point — `tests/test_main.py` (Implemented — 4 tests)
+
+Covers `main.py` end-to-end CLI workflows (`--config`, `--requests`, `--generate-only`, `--output`, and error handling).
+
+| Test Case | Category | Description | Expected Behavior |
+| :--- | :--- | :--- | :--- |
+| `test_main_end_to_end_generate_and_simulate` | Integration / CLI | Runs full CLI generation + simulation + export (`10` `UP_PEAK` calls). | Returns exit code `0`, writes valid `requests.csv` (10 rows) and `output.csv` (30 rows), prints report. |
+| `test_main_generate_only_creates_requests_without_output` | CLI Mode | Runs `--generate-only` with `8` calls. | Returns `0`, writes `requests.csv`, does not create `output.csv`. |
+| `test_main_with_existing_requests_csv` | Interoperability | Runs `--requests` on a pre-existing contract `requests.csv`. | Returns `0`, simulates exact loaded requests, writes 6 `output.csv` rows. |
+| `test_main_invalid_flags_and_missing_config_return_nonzero` | Error Handling | Tests missing config path, `--generate-only` + `--requests` conflict, and `--mode ESP32`. | Returns exit code `1` cleanly without unhandled exceptions. |
+
+---
+
+### 4.8 Planned Modules
 
 | Module | Planned Test File | Status | Focus Areas |
 | :--- | :--- | :--- | :--- |
-| `RequestGenerator` | `tests/test_request_generator.py` | Planned | Serviceable `(src, dst)` generation (Rule 6), `src != dst`, sorting by `(time_s, request_id)`, seed reproducibility, exact `requests.csv` header & round-trip. |
-| `SimulationEngine` | `tests/test_simulation_engine.py` | Planned | Deterministic simulation with `seed`, `ASSIGN`/`PICKUP`/`DROPOFF` timestamps (doors open), full-car re-request, exact `output.csv` format (3 rows/request), metrics (`PICKUP-ASSIGN`, `DROPOFF-PICKUP`, `DROPOFF-ASSIGN`). |
-| End-to-End & HIL | `tests/test_integration.py` | Planned | Full simulation on `data/building_config.json`, JSON Schema compliance across all emitted messages and CSV outputs. |
+| Visualization GUI | `tests/test_gui.py` (optional) | Planned | Replay from `output.csv` / live `on_tick` state rendering. |
+| ESP32 Protocol / HIL | `tests/test_esp32_protocol.py` | Planned (Final Phase) | Mocked WiFi/BLE transport, strict `Request`/`Response`/`ElevatorState` exchange, timeouts & fallback. |
