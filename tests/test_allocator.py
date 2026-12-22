@@ -61,13 +61,12 @@ class TestElevatorAllocator(unittest.TestCase):
         with self.assertRaises(ValueError):
             ElevatorAllocator(mode="CLOUD")
 
-    def test_allocate_esp32_raises_not_implemented(self) -> None:
-        """Raises NotImplementedError in ESP32 mode (deferred to final HIL phase)."""
-        building = _make_building([_make_elevator_dict("E1", {"min": 0, "max": 10})], 0, 10)
-        allocator = ElevatorAllocator(mode="ESP32", esp32_endpoint="http://192.168.1.50")
-
-        with self.assertRaises(NotImplementedError):
-            allocator.allocate(building, Call("R1", 0.0, 0, 5), current_time=0.0)
+    def test_esp32_mode_requires_endpoint(self) -> None:
+        """Raises ValueError in ESP32 mode when esp32_endpoint is omitted or blank."""
+        with self.assertRaises(ValueError):
+            ElevatorAllocator(mode="ESP32", esp32_endpoint=None)
+        with self.assertRaises(ValueError):
+            ElevatorAllocator(mode="ESP32", esp32_endpoint="  ")
 
     def test_allocate_respects_serviceability_rule8(self) -> None:
         """Assigns only to elevators serving both src and dst even if an ineligible car is closer."""

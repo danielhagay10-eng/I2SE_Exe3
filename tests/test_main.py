@@ -124,7 +124,7 @@ class TestMainCLI(unittest.TestCase):
             self.assertIn("loaded from", stdout.getvalue())
 
     def test_main_invalid_flags_and_missing_config_return_nonzero(self) -> None:
-        """Returns exit code 1 cleanly for missing config, conflicting flags, or ESP32 stub mode."""
+        """Returns exit code 1 cleanly for missing config, conflicting flags, or missing ESP32 endpoint."""
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp = Path(tmp_dir)
             req_path = tmp / "req.csv"

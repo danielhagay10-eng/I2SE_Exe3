@@ -222,6 +222,8 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
-# Generated simulation outputs
-output/
+# Generated simulation outputs (keep the two matched sample files linked in README)
+output/*
+!output/requests.csv
+!output/output.csv
 

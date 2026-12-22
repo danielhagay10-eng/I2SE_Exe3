@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +27,7 @@ from typing import Callable
 from simulator.allocator import ElevatorAllocator
 from simulator.building import Building
 from simulator.call import Call, _is_strict_number
+from simulator.excel_report import build_elevator_activity_rows
 from simulator.request_generator import RequestGenerator
 from simulator.simulation_engine import SimulationEngine
 
@@ -225,7 +227,12 @@ class PlaybackController:
         self._prune_transfers()
         return events
 
-    def advance_real_time(self, real_dt_s: float) -> list[dict]:
+    def advance_real_time(
+        self,
+        real_dt_s: float,
+        *,
+        max_wall_time_s: float | None = None,
+    ) -> list[dict]:
         """Advance the simulation proportionally to real wall-clock time `real_dt_s`.
 
         Converts `real_dt_s * self.speed_multiplier` into whole `engine.dt` ticks so all
@@ -234,6 +241,9 @@ class PlaybackController:
 
         Args:
             real_dt_s: Non-negative real wall-clock seconds elapsed since the previous frame.
+            max_wall_time_s: Optional per-frame wall-clock work cap (seconds) used by the
+                GUI loop to guarantee the UI thread never freezes during heavy call bursts
+                or high playback speeds. `None` (default) drains the entire budget.
 
         Returns:
             List of `OutputCsvRow` events emitted during this frame.
@@ -255,11 +265,23 @@ class PlaybackController:
         emitted: list[dict] = []
         dt = self.engine.dt
         eps = 1e-12
+        wall_start = time.perf_counter() if max_wall_time_s is not None else 0.0
+        ticks_executed = 0
 
         while self._sim_budget_s + eps >= dt and not self.engine.is_finished():
             tick_events = self.engine.step_once(fast_forward_idle=False)
             emitted.extend(tick_events)
             self._sim_budget_s = max(0.0, self._sim_budget_s - dt)
+            ticks_executed += 1
+
+            if (
+                max_wall_time_s is not None
+                and ticks_executed >= 1
+                and (time.perf_counter() - wall_start) >= max_wall_time_s
+            ):
+                # Cap carry-over budget to prevent backlog death-spiral on slow bursts
+                self._sim_budget_s = min(self._sim_budget_s, dt * 6.0)
+                break
 
         self._register_events(emitted)
         self._prune_transfers()
@@ -268,7 +290,7 @@ class PlaybackController:
             self.is_playing = False
             self._sim_budget_s = 0.0
             self.last_action_hebrew = (
-                "הסימולציה הסתיימה — כל הנוסעים הגיעו ליעדם וכל המעליות פנויות"
+                "הסימולציה הסתיימה — כל הנוסעים הגיעו ליעדם! ניתן לפתוח 'טבלת מעליות' או לייצא ל-Excel"
             )
 
         return emitted
@@ -311,7 +333,9 @@ class ElevatorVisualizerGUI:
     PERSON_EXIT_COLOR = "#fb923c"    # Bright orange — walking out of elevator (DROPOFF)
 
     SPEED_PRESETS = (0.5, 1.0, 2.0, 5.0, 10.0, 25.0, 50.0)
-    FRAME_INTERVAL_MS = 16  # ~60 FPS smooth animation
+    FRAME_INTERVAL_MS = 33       # ~30 FPS smooth, responsive UI without saturating Tk
+    FRAME_WORK_BUDGET_S = 0.020  # Max 20ms simulation work per GUI frame (prevents freezes)
+    MAX_VISIBLE_LOG_LINES = 300  # Keep Text widget snappy; full history exported to CSV/Excel
 
     ALGORITHM_DESC_HEBREW = (
         "איך האלגוריתם עובד (Destination Dispatch): "
@@ -353,14 +377,17 @@ class ElevatorVisualizerGUI:
         self._last_frame_perf: float | None = None
         self._logged_event_count: int = 0
         self._auto_exported: bool = False
+        self._static_layout_key: tuple | None = None
+        self._layout_cache: dict = {}
+        self._last_rendered_state_key: tuple | None = None
 
         self.root = tk.Tk()
         self.root.title(
             f"סימולטור מעליות חכם — {self.controller.engine.building.name}"
         )
         self.root.configure(bg=self.BG_SKY)
-        self.root.geometry("1280x840")
-        self.root.minsize(1020, 680)
+        self.root.geometry("1340x860")
+        self.root.minsize(1060, 700)
 
         self._build_ui()
         self._render_all()
@@ -454,54 +481,44 @@ class ElevatorVisualizerGUI:
         body = tk.Frame(self.root, bg=self.BG_SKY, padx=12, pady=10)
         body.pack(fill=tk.BOTH, expand=True)
 
-        # Left: Building Canvas (with vertical scrollbar for tall 100-floor skyscrapers) + Legend
+        # Left: Full Fit-to-Screen Building Canvas (ALL floors & ALL elevators visible without scrolling)
         canvas_frame = tk.Frame(
             body, bg=self.BG_PANEL, highlightbackground=self.BORDER, highlightthickness=1
         )
         canvas_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 12))
 
-        canvas_scroll_row = tk.Frame(canvas_frame, bg=self.BG_SKY)
-        canvas_scroll_row.pack(fill=tk.BOTH, expand=True, padx=6, pady=(6, 2))
-
-        self.canvas_scrollbar = tk.Scrollbar(canvas_scroll_row, orient=tk.VERTICAL)
-        self.canvas_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
-
         self.canvas = tk.Canvas(
-            canvas_scroll_row,
+            canvas_frame,
             bg=self.BG_SKY,
             highlightthickness=0,
-            yscrollcommand=self.canvas_scrollbar.set,
         )
-        self.canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        self.canvas_scrollbar.configure(command=self.canvas.yview)
-        self.canvas.bind("<Configure>", lambda _e: self._render_canvas())
-        self.canvas.bind(
-            "<MouseWheel>",
-            lambda e: self.canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"),
-        )
+        self.canvas.pack(fill=tk.BOTH, expand=True, padx=6, pady=(6, 2))
+        self.canvas.bind("<Configure>", self._on_canvas_resize)
 
-        # Color Legend Strip at bottom of building view
-        legend = tk.Frame(canvas_frame, bg=self.BG_PANEL, padx=10, pady=5)
+        # Compact, non-overlapping Legend Strip at bottom of building view
+        legend = tk.Frame(canvas_frame, bg=self.BG_PANEL, padx=8, pady=5)
         legend.pack(fill=tk.X)
         legend_items = [
-            ("ממתין בקומה", self.PERSON_WAIT_COLOR),
-            ("נכנס למעלית (PICKUP)", self.PERSON_ENTER_COLOR),
-            ("יוצא מהמעלית (DROPOFF)", self.PERSON_EXIT_COLOR),
-            ("נוסע בתוך המעלית", self.PERSON_RIDE_COLOR),
+            ("ממתין", self.PERSON_WAIT_COLOR),
+            ("נכנס (PICKUP)", self.PERSON_ENTER_COLOR),
+            ("יוצא (DROPOFF)", self.PERSON_EXIT_COLOR),
+            ("נוסע במעלית", self.PERSON_RIDE_COLOR),
             ("עולה", self.STATE_COLORS["UP"]),
             ("יורד", self.STATE_COLORS["DOWN"]),
             ("דלתות פתוחות", self.STATE_COLORS["DOORS_OPEN"]),
         ]
         for text, color in legend_items:
+            chip = tk.Frame(legend, bg=self.BG_PANEL)
+            chip.pack(side=tk.RIGHT, padx=(6, 4))
             tk.Label(
-                legend, text="●", bg=self.BG_PANEL, fg=color, font=("Segoe UI", 10, "bold")
-            ).pack(side=tk.RIGHT, padx=(6, 1))
+                chip, text="●", bg=self.BG_PANEL, fg=color, font=("Segoe UI", 9, "bold")
+            ).pack(side=tk.RIGHT, padx=(2, 0))
             tk.Label(
-                legend, text=text, bg=self.BG_PANEL, fg=self.TEXT_MUTED, font=("Segoe UI", 8)
-            ).pack(side=tk.RIGHT, padx=(0, 8))
+                chip, text=text, bg=self.BG_PANEL, fg=self.TEXT_MUTED, font=("Segoe UI", 8)
+            ).pack(side=tk.RIGHT)
 
         # Right: Controls + Telemetry Sidebar
-        sidebar = tk.Frame(body, bg=self.BG_SKY, width=385)
+        sidebar = tk.Frame(body, bg=self.BG_SKY, width=400)
         sidebar.pack(side=tk.RIGHT, fill=tk.Y)
         sidebar.pack_propagate(False)
 
@@ -552,6 +569,38 @@ class ElevatorVisualizerGUI:
             bg="#0284c7", fg=self.TEXT_PRIMARY, font=("Segoe UI", 9, "bold"),
             relief=tk.FLAT, padx=8, pady=5, cursor="hand2",
         ).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(4, 0))
+
+        # --- Per-Elevator Report & Excel Export Row ---
+        report_row = tk.Frame(panel, bg=self.BG_PANEL)
+        report_row.pack(fill=tk.X, pady=(0, 8))
+
+        self.excel_btn = tk.Button(
+            report_row,
+            text="📊 ייצוא דוח Excel (.xlsx)",
+            command=self._on_export_excel,
+            bg="#0f766e",
+            fg=self.TEXT_PRIMARY,
+            font=("Segoe UI", 9, "bold"),
+            relief=tk.FLAT,
+            padx=8,
+            pady=5,
+            cursor="hand2",
+        )
+        self.excel_btn.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 4))
+
+        self.report_table_btn = tk.Button(
+            report_row,
+            text="📋 טבלת תיעוד מעליות",
+            command=self._on_open_elevator_report,
+            bg="#3730a3",
+            fg=self.TEXT_PRIMARY,
+            font=("Segoe UI", 9, "bold"),
+            relief=tk.FLAT,
+            padx=8,
+            pady=5,
+            cursor="hand2",
+        )
+        self.report_table_btn.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(4, 0))
 
         # --- Speed Ratio Slider + Presets ---
         speed_hdr = tk.Frame(panel, bg=self.BG_PANEL)
@@ -660,29 +709,59 @@ class ElevatorVisualizerGUI:
             fg=self.TEXT_PRIMARY, font=("Segoe UI", 10, "bold"),
         ).pack(anchor=tk.E, pady=(0, 5))
 
-        self._elevator_cards_container = tk.Frame(panel, bg=self.BG_PANEL)
+        self._elevator_cards_outer = tk.Frame(panel, bg=self.BG_PANEL)
+        self._elevator_cards_outer.pack(fill=tk.X)
+        self._elevator_cards_container = tk.Frame(self._elevator_cards_outer, bg=self.BG_PANEL)
         self._elevator_cards_container.pack(fill=tk.X)
         self.elevator_labels: dict[str, tk.Label] = {}
         self._rebuild_elevator_cards()
 
     def _rebuild_elevator_cards(self) -> None:
-        """Rebuild the per-elevator status card labels (called at startup and on reconfigure)."""
+        """Rebuild compact per-elevator status card labels (capped height for many elevators)."""
         tk = self._tk
-        for child in self._elevator_cards_container.winfo_children():
+        for child in self._elevator_cards_outer.winfo_children():
             child.destroy()
         self.elevator_labels.clear()
 
-        for elevator in self.controller.engine.building.elevators:
+        elevators = self.controller.engine.building.elevators
+        if len(elevators) > 4:
+            # Keep sidebar balanced when there are 5..20 elevators
+            cards_canvas = tk.Canvas(
+                self._elevator_cards_outer, bg=self.BG_PANEL, height=136, highlightthickness=0
+            )
+            sb = tk.Scrollbar(
+                self._elevator_cards_outer, orient=tk.VERTICAL, command=cards_canvas.yview
+            )
+            cards_canvas.configure(yscrollcommand=sb.set)
+            sb.pack(side=tk.RIGHT, fill=tk.Y)
+            cards_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+            inner = tk.Frame(cards_canvas, bg=self.BG_PANEL)
+            win_id = cards_canvas.create_window((0, 0), window=inner, anchor="nw")
+            inner.bind(
+                "<Configure>",
+                lambda _e, c=cards_canvas: c.configure(scrollregion=c.bbox("all")),
+            )
+            cards_canvas.bind(
+                "<Configure>",
+                lambda e, c=cards_canvas, w=win_id: c.itemconfigure(w, width=e.width),
+            )
+            container = inner
+        else:
+            container = tk.Frame(self._elevator_cards_outer, bg=self.BG_PANEL)
+            container.pack(fill=tk.X)
+
+        self._elevator_cards_container = container
+        for elevator in elevators:
             lbl = tk.Label(
-                self._elevator_cards_container,
+                container,
                 text="",
                 bg=self.BG_CARD,
                 fg=self.TEXT_PRIMARY,
-                font=("Consolas", 9),
+                font=("Consolas", 8),
                 anchor=tk.W,
                 justify=tk.LEFT,
                 padx=8,
-                pady=4,
+                pady=3,
             )
             lbl.pack(fill=tk.X, pady=2)
             self.elevator_labels[elevator.elevator_id] = lbl
@@ -715,6 +794,8 @@ class ElevatorVisualizerGUI:
         self.controller = self._on_reconfigure(setup)
         self._logged_event_count = 0
         self._auto_exported = False
+        self._static_layout_key = None
+        self._last_rendered_state_key = None
 
         # Sync window title, header, speed slider, elevator cards, and event log
         building = self.controller.engine.building
@@ -779,6 +860,8 @@ class ElevatorVisualizerGUI:
         self._last_frame_perf = None
         self._logged_event_count = 0
         self._auto_exported = False
+        self._static_layout_key = None
+        self._last_rendered_state_key = None
         self.event_text.configure(state=tk.NORMAL)
         self.event_text.delete("1.0", tk.END)
         self.event_text.configure(state=tk.DISABLED)
@@ -800,7 +883,7 @@ class ElevatorVisualizerGUI:
     def _on_export_csv(self) -> None:
         """Prompt for a file path and export the current simulation `output.csv`."""
         chosen = self._filedialog.asksaveasfilename(
-            title="Export output.csv",
+            title="ייצוא output.csv",
             initialdir=str(self.output_path.parent),
             initialfile=self.output_path.name,
             defaultextension=".csv",
@@ -809,21 +892,245 @@ class ElevatorVisualizerGUI:
         if not chosen:
             return
         self.controller.engine.export_output(chosen)
-        self._messagebox.showinfo("Export Complete", f"Saved contract output.csv to:\n{chosen}")
+        self._messagebox.showinfo("הייצוא הושלם", f"קובץ output.csv נשמר בהצלחה:\n{chosen}")
+
+    def _on_export_excel(self, parent=None) -> None:
+        """Prompt for a file path and export a multi-sheet per-elevator Excel (`.xlsx`) workbook."""
+        default_name = f"{self.output_path.stem}_elevators_report.xlsx"
+        chosen = self._filedialog.asksaveasfilename(
+            parent=parent or self.root,
+            title="שמירת דוח תיעוד מעליות ל-Excel",
+            initialdir=str(self.output_path.parent),
+            initialfile=default_name,
+            defaultextension=".xlsx",
+            filetypes=[("Excel Workbook", "*.xlsx"), ("All files", "*.*")],
+        )
+        if not chosen:
+            return
+        saved_path = self.controller.engine.export_excel_report(chosen)
+        self._messagebox.showinfo(
+            "דוח Excel נשמר בהצלחה",
+            (
+                f"דוח התיעוד המלא (גיליון סיכום + יומן מלא + גיליון נפרד לכל מעלית) נשמר ב:\n"
+                f"{saved_path}"
+            ),
+            parent=parent or self.root,
+        )
+
+    def _on_open_elevator_report(self) -> None:
+        """Open an interactive multi-tab window showing every elevator's full activity table."""
+        tk = self._tk
+        ttk = self._ttk
+        engine = self.controller.engine
+        building = engine.building
+        sorted_records = sorted(engine.output_records, key=lambda r: r["time_s"])
+        all_rows, rows_by_elevator, summary_rows = build_elevator_activity_rows(
+            building, sorted_records
+        )
+
+        win = tk.Toplevel(self.root)
+        win.title(f"דוח תיעוד מעליות — {building.name}")
+        win.configure(bg=self.BG_SKY)
+        win.geometry("1160x660")
+        win.minsize(900, 480)
+        win.transient(self.root)
+
+        # Header + Direct Excel Export Button
+        top_bar = tk.Frame(win, bg=self.BG_PANEL, padx=14, pady=10)
+        top_bar.pack(fill=tk.X)
+
+        tk.Label(
+            top_bar,
+            text=f"תיעוד מפורט לפי מעלית — {building.name} ({len(all_rows)} אירועים)",
+            bg=self.BG_PANEL,
+            fg=self.TEXT_PRIMARY,
+            font=("Segoe UI", 12, "bold"),
+        ).pack(side=tk.RIGHT)
+
+        tk.Button(
+            top_bar,
+            text="📊 שמור הכל ל-Excel (.xlsx)",
+            command=lambda: self._on_export_excel(parent=win),
+            bg="#10b981",
+            fg="#042f2e",
+            font=("Segoe UI", 10, "bold"),
+            relief=tk.FLAT,
+            padx=14,
+            pady=6,
+            cursor="hand2",
+        ).pack(side=tk.LEFT)
+
+        # Styled dark ttk Notebook & Treeview
+        style = ttk.Style(win)
+        try:
+            style.theme_use("clam")
+        except Exception:
+            pass
+        style.configure("Report.TNotebook", background=self.BG_SKY, borderwidth=0)
+        style.configure(
+            "Report.TNotebook.Tab",
+            background=self.BG_PANEL,
+            foreground=self.TEXT_PRIMARY,
+            padding=(12, 6),
+            font=("Segoe UI", 9, "bold"),
+        )
+        style.map(
+            "Report.TNotebook.Tab",
+            background=[("selected", "#0284c7")],
+            foreground=[("selected", "#ffffff")],
+        )
+        style.configure(
+            "Report.Treeview",
+            background="#0f172a",
+            fieldbackground="#0f172a",
+            foreground=self.TEXT_PRIMARY,
+            rowheight=24,
+            font=("Segoe UI", 9),
+        )
+        style.configure(
+            "Report.Treeview.Heading",
+            background="#1e293b",
+            foreground="#38bdf8",
+            font=("Segoe UI", 9, "bold"),
+        )
+
+        notebook = ttk.Notebook(win, style="Report.TNotebook")
+        notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+
+        def add_table_tab(
+            tab_title: str,
+            columns: list[tuple[str, str, int, str]],
+            data_rows: list[tuple],
+            tags_per_row: list[str] | None = None,
+        ) -> None:
+            tab = tk.Frame(notebook, bg=self.BG_SKY)
+            notebook.add(tab, text=tab_title)
+
+            col_ids = [c[0] for c in columns]
+            tree = ttk.Treeview(
+                tab,
+                columns=col_ids,
+                show="headings",
+                style="Report.Treeview",
+            )
+            vsb = tk.Scrollbar(tab, orient=tk.VERTICAL, command=tree.yview)
+            hsb = tk.Scrollbar(tab, orient=tk.HORIZONTAL, command=tree.xview)
+            tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+
+            vsb.pack(side=tk.RIGHT, fill=tk.Y)
+            hsb.pack(side=tk.BOTTOM, fill=tk.X)
+            tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+            for cid, heading, col_w, anchor in columns:
+                tree.heading(cid, text=heading)
+                tree.column(cid, width=col_w, minwidth=60, anchor=anchor)
+
+            tree.tag_configure("ASSIGN", foreground="#93c5fd")
+            tree.tag_configure("PICKUP", foreground="#6ee7b7")
+            tree.tag_configure("DROPOFF", foreground="#fcd34d")
+            tree.tag_configure("TOTAL", background="#1e293b", foreground="#38bdf8")
+
+            for idx, vals in enumerate(data_rows):
+                row_tag = (tags_per_row[idx],) if tags_per_row else ()
+                tree.insert("", tk.END, values=vals, tags=row_tag)
+
+        # Tab 1: Per-elevator Summary
+        summary_cols = [
+            ("el", "מעלית", 95, "center"),
+            ("floors", "קומות שירות", 130, "center"),
+            ("assigned", "קריאות", 80, "center"),
+            ("pickups", "איסופים", 80, "center"),
+            ("dropoffs", "הורדות", 80, "center"),
+            ("peak", "שיא נוסעים", 95, "center"),
+            ("cap", "קיבולת", 80, "center"),
+            ("wait", "המתנה ממוצעת (שנ')", 135, "center"),
+            ("ride", "נסיעה ממוצעת (שנ')", 135, "center"),
+            ("tot", "זמן כולל ממוצע (שנ')", 145, "center"),
+        ]
+        summary_data = [
+            (
+                s["elevator_id"],
+                s["served_floors"],
+                s["assigned_count"],
+                s["pickups_count"],
+                s["dropoffs_count"],
+                s["peak_persons"],
+                s["max_persons"],
+                f"{s['avg_waiting_s']:.2f}",
+                f"{s['avg_ride_s']:.2f}",
+                f"{s['avg_total_s']:.2f}",
+            )
+            for s in summary_rows
+        ]
+        summary_tags = [""] * max(0, len(summary_data) - 1) + (["TOTAL"] if summary_data else [])
+        add_table_tab("סיכום מעליות", summary_cols, summary_data, summary_tags)
+
+        # Detail columns shared by Combined Log + Individual Elevator tabs
+        detail_cols = [
+            ("time", "זמן (שנ')", 78, "center"),
+            ("el", "מעלית", 68, "center"),
+            ("action", "פעולה", 105, "center"),
+            ("req", "בקשה", 72, "center"),
+            ("floor", "קומה", 62, "center"),
+            ("route", "מוצא → יעד", 90, "center"),
+            ("inside", "אנשים במעלית", 105, "center"),
+            ("waiting", "ממתינים בקומה", 110, "center"),
+            ("wait_t", "המתנה (שנ')", 90, "center"),
+            ("desc", "תיאור מלא", 410, "e"),
+        ]
+
+        def to_detail_table(rows: list[dict]) -> tuple[list[tuple], list[str]]:
+            vals = [
+                (
+                    f"{r['time_s']:.2f}",
+                    r["elevator_id"],
+                    r["action_he"],
+                    r["request_id"],
+                    r["floor"],
+                    f"{r['src']} → {r['dst']}",
+                    f"{r['persons_inside']}/{r['max_persons']}",
+                    r["waiting_on_floor"],
+                    "" if r["waiting_time_s"] is None else f"{r['waiting_time_s']:.2f}",
+                    r["description_he"],
+                )
+                for r in rows
+            ]
+            tags = [r["event"] for r in rows]
+            return vals, tags
+
+        # Tab 2: Combined Log
+        all_vals, all_tags = to_detail_table(all_rows)
+        add_table_tab("יומן מלא", detail_cols, all_vals, all_tags)
+
+        # Tabs 3..N: Dedicated Tab per Elevator
+        for el in building.elevators:
+            el_vals, el_tags = to_detail_table(rows_by_elevator.get(el.elevator_id, []))
+            add_table_tab(f"מעלית {el.elevator_id} ({len(el_vals)})", detail_cols, el_vals, el_tags)
 
     def _update_play_button(self) -> None:
-        """Synchronize the Play/Pause button and header status badge."""
+        """Synchronize the Play/Pause button, header status badge, and finish highlights."""
         if self.controller.engine.is_finished():
             self.play_btn.configure(text="✓ הסתיים", bg="#64748b", fg=self.TEXT_PRIMARY)
             self.status_label.configure(text="הסתיים", bg="#059669")
+            self.excel_btn.configure(bg="#10b981", fg="#042f2e")
+            self.report_table_btn.configure(bg="#6366f1", fg="#ffffff")
         elif self.controller.is_playing:
             self.play_btn.configure(text="⏸ Pause", bg="#f59e0b", fg="#1e1b4b")
             self.status_label.configure(
                 text=f"רץ ({self.controller.speed_multiplier:g}x)", bg="#0284c7"
             )
+            self.excel_btn.configure(bg="#0f766e", fg=self.TEXT_PRIMARY)
+            self.report_table_btn.configure(bg="#3730a3", fg=self.TEXT_PRIMARY)
         else:
             self.play_btn.configure(text="▶ Play", bg="#10b981", fg="#042f2e")
             self.status_label.configure(text="מושהה", bg="#334155")
+            self.excel_btn.configure(bg="#0f766e", fg=self.TEXT_PRIMARY)
+            self.report_table_btn.configure(bg="#3730a3", fg=self.TEXT_PRIMARY)
+
+    def _on_canvas_resize(self, _event=None) -> None:
+        """Invalidate cached static layer and redraw immediately when the window resizes."""
+        self._static_layout_key = None
+        self._render_canvas()
 
     # --- Drawing Helpers ---
 
@@ -834,19 +1141,12 @@ class ElevatorVisualizerGUI:
         height: float,
         color: str,
         label: str | None = None,
+        tags: str = "dynamic",
     ) -> None:
-        """Draw a compact stick-figure passenger standing at `(cx, foot_y)` on the canvas.
-
-        Args:
-            cx: Horizontal center coordinate of the person.
-            foot_y: Bottom Y coordinate (floor line) where the person's feet rest.
-            height: Total pixel height of the stick figure (scales cleanly with floor height).
-            color: Fill/stroke color (encodes waiting / riding / entering / exiting).
-            label: Optional small badge drawn above the person's head (e.g., `"→12"`).
-        """
+        """Draw a compact stick-figure passenger standing at `(cx, foot_y)` on the canvas."""
         canvas = self.canvas
-        h = max(10.0, min(height, 26.0))
-        head_r = max(2.2, h * 0.16)
+        h = max(9.0, min(height, 24.0))
+        head_r = max(2.0, h * 0.16)
         head_cy = foot_y - h + head_r
         neck_y = head_cy + head_r
         hip_y = foot_y - h * 0.34
@@ -854,18 +1154,14 @@ class ElevatorVisualizerGUI:
         arm_span = h * 0.24
         leg_span = h * 0.20
 
-        # Head
         canvas.create_oval(
             cx - head_r, head_cy - head_r, cx + head_r, head_cy + head_r,
-            fill=color, outline="",
+            fill=color, outline="", tags=tags,
         )
-        # Torso
-        canvas.create_line(cx, neck_y, cx, hip_y, fill=color, width=1.6)
-        # Arms
-        canvas.create_line(cx - arm_span, arm_y, cx + arm_span, arm_y, fill=color, width=1.4)
-        # Legs
-        canvas.create_line(cx, hip_y, cx - leg_span, foot_y, fill=color, width=1.5)
-        canvas.create_line(cx, hip_y, cx + leg_span, foot_y, fill=color, width=1.5)
+        canvas.create_line(cx, neck_y, cx, hip_y, fill=color, width=1.5, tags=tags)
+        canvas.create_line(cx - arm_span, arm_y, cx + arm_span, arm_y, fill=color, width=1.3, tags=tags)
+        canvas.create_line(cx, hip_y, cx - leg_span, foot_y, fill=color, width=1.4, tags=tags)
+        canvas.create_line(cx, hip_y, cx + leg_span, foot_y, fill=color, width=1.4, tags=tags)
 
         if label:
             canvas.create_text(
@@ -874,22 +1170,25 @@ class ElevatorVisualizerGUI:
                 text=label,
                 fill=color,
                 font=("Consolas", 7, "bold"),
+                tags=tags,
             )
 
-    # --- Frame Loop & Rendering ---
+    # --- Frame Loop & Layered Rendering ---
 
     def _schedule_next_frame(self) -> None:
-        """Schedule the next animation frame (~60 FPS)."""
+        """Schedule the next animation frame (~30 FPS)."""
         self.root.after(self.FRAME_INTERVAL_MS, self._tick_frame)
 
     def _tick_frame(self) -> None:
-        """Measure real wall-clock delta, advance controller proportionally, and redraw."""
+        """Measure wall-clock delta, advance controller with frame time budget, and redraw."""
         now = time.perf_counter()
         if self.controller.is_playing:
             if self._last_frame_perf is not None:
                 real_dt = max(0.0, now - self._last_frame_perf)
-                self.controller.advance_real_time(real_dt)
-            self._last_frame_perf = now
+                self.controller.advance_real_time(
+                    real_dt, max_wall_time_s=self.FRAME_WORK_BUDGET_S
+                )
+            self._last_frame_perf = time.perf_counter()
         else:
             self._last_frame_perf = None
 
@@ -898,7 +1197,17 @@ class ElevatorVisualizerGUI:
             self.controller.engine.export_output(self.output_path)
             self._auto_exported = True
 
-        self._render_all()
+        engine = self.controller.engine
+        state_key = (
+            engine.current_time,
+            len(engine.output_records),
+            self.controller.is_playing,
+            len(self.controller.active_transfers),
+        )
+        if state_key != self._last_rendered_state_key or self._static_layout_key is None:
+            self._render_all()
+            self._last_rendered_state_key = state_key
+
         self._schedule_next_frame()
 
     def _render_all(self) -> None:
@@ -910,278 +1219,464 @@ class ElevatorVisualizerGUI:
         self._render_canvas()
         self._render_telemetry()
 
-    def _render_canvas(self) -> None:
-        """Draw the illustrated building, dynamic shafts, elevators, riding & moving people."""
+    def _render_static_background(self, width: int, height: int) -> dict:
+        """Draw the entire static building shell fitted to `(width, height)` with ZERO overlap.
+
+        Cached under Canvas tag `"static"` and only rebuilt on window resize or building change,
+        eliminating thousands of redundant per-frame Canvas allocations.
+        """
         canvas = self.canvas
-        canvas.delete("all")
+        canvas.delete("static")
 
-        width = max(canvas.winfo_width(), 520)
-        viewport_h = max(canvas.winfo_height(), 460)
-
-        engine = self.controller.engine
-        building = engine.building
+        building = self.controller.engine.building
         min_f = building.min_floor
         max_f = building.max_floor
         num_floors = max(1, max_f - min_f + 1)
         elevators = building.elevators
         lobby_floor = building.metadata.get("lobby_floor", 0 if 0 in building.floors else min_f)
 
-        # Building geometry inside the sky canvas: enforce a minimum readable floor height
-        # so 100-floor skyscrapers scroll smoothly instead of squishing floors together.
-        roof_h = 46
-        ground_h = 20
-        min_floor_px = 22.0
-        min_required_h = int(roof_h + 8 + num_floors * min_floor_px + ground_h)
-        height = max(viewport_h, min_required_h)
-        canvas.configure(scrollregion=(0, 0, width, height))
-
-        bldg_left = 68
-        bldg_right = width - 18
-        bldg_top = roof_h + 8
-        bldg_bottom = height - ground_h
-        usable_h = max(120, bldg_bottom - bldg_top)
+        # Fit ALL floors and ALL elevators cleanly inside the viewport (NO scrollbar!)
+        # Two dedicated non-overlapping roof bands:
+        #   Row 1 (y: 14..36): Centered building title banner
+        #   Row 2 (y: 38..58): Individual elevator shaft ID badges (E1, E2, ...)
+        title_band_top = 14
+        title_band_bot = 36
+        shaft_hdr_top = 38
+        bldg_top = 60
+        ground_h = 16
+        bldg_bottom = max(bldg_top + 120, height - ground_h)
+        usable_h = bldg_bottom - bldg_top
         floor_h = usable_h / num_floors
 
-        # Inside building: [left facade/windows] [elevator shafts] [hallway with waiting/moving people]
-        facade_w = 54
-        hallway_w = max(175, int((bldg_right - bldg_left) * 0.34))
+        bldg_left = 68
+        bldg_right = max(bldg_left + 320, width - 16)
+        facade_w = 44 if (bldg_right - bldg_left) >= 480 else 28
+        hallway_w = max(145, min(250, int((bldg_right - bldg_left) * 0.28)))
         shafts_left = bldg_left + facade_w
-        shafts_right = max(shafts_left + 140, bldg_right - hallway_w)
+        shafts_right = max(shafts_left + 120, bldg_right - hallway_w)
         shafts_area_w = shafts_right - shafts_left
         shaft_slot_w = shafts_area_w / max(1, len(elevators))
-        shaft_w = min(96, shaft_slot_w * 0.76)
+        shaft_w = max(18.0, min(92.0, shaft_slot_w * 0.80))
 
         def floor_top_y(floor_val: float) -> float:
             return bldg_top + (max_f - floor_val) * floor_h
 
-        # 1. Ground strip & building outer shell + roof
+        def floor_center_y(floor_val: float) -> float:
+            return floor_top_y(floor_val) + floor_h * 0.5
+
+        # 1. Ground strip & building exterior
         canvas.create_rectangle(
-            0, bldg_bottom, width, height, fill=self.GROUND_COLOR, outline=""
+            0, bldg_bottom, width, height, fill=self.GROUND_COLOR, outline="", tags="static"
         )
-        # Roof parapet + subtle spire & building sign
+
+        # Roof Row 1: Building Title Banner (completely separate from elevator IDs!)
         canvas.create_rectangle(
-            bldg_left - 6, bldg_top - 26, bldg_right + 6, bldg_top,
-            fill=self.BUILDING_ROOF, outline="#475569", width=1.5,
+            bldg_left - 4, title_band_top, bldg_right + 4, title_band_bot,
+            fill="#24344d", outline="#475569", width=1, tags="static",
         )
         mid_bldg = (bldg_left + bldg_right) / 2
         canvas.create_line(
-            mid_bldg, bldg_top - 26, mid_bldg, bldg_top - 42, fill="#94a3b8", width=2
+            mid_bldg, title_band_top, mid_bldg, 4, fill="#94a3b8", width=2, tags="static"
         )
         canvas.create_oval(
-            mid_bldg - 3, bldg_top - 45, mid_bldg + 3, bldg_top - 39,
-            fill="#ef4444", outline="",
+            mid_bldg - 3, 2, mid_bldg + 3, 8, fill="#ef4444", outline="", tags="static"
         )
         canvas.create_text(
             mid_bldg,
-            bldg_top - 13,
-            text=building.name,
+            (title_band_top + title_band_bot) / 2,
+            text=f"{building.name}  ({num_floors} קומות | {len(elevators)} מעליות)",
             fill=self.TEXT_PRIMARY,
-            font=("Segoe UI", 10, "bold"),
+            font=("Segoe UI", 9, "bold"),
+            tags="static",
+        )
+
+        # Roof Row 2: Dedicated Shaft Header Strip (zero collision with building title)
+        canvas.create_rectangle(
+            bldg_left - 4, shaft_hdr_top, bldg_right + 4, bldg_top,
+            fill=self.BUILDING_ROOF, outline="#475569", width=1, tags="static",
+        )
+        canvas.create_text(
+            (shafts_right + bldg_right) / 2,
+            (shaft_hdr_top + bldg_top) / 2,
+            text="מסדרון ממתינים",
+            fill=self.TEXT_MUTED,
+            font=("Segoe UI", 8, "bold"),
+            tags="static",
         )
 
         # Building exterior box
         canvas.create_rectangle(
             bldg_left, bldg_top, bldg_right, bldg_bottom,
-            fill=self.BUILDING_WALL, outline="#64748b", width=2,
+            fill=self.BUILDING_WALL, outline="#64748b", width=2, tags="static",
         )
 
-        # 2. Floor slabs, basement/lobby styling, facade windows, and floor numbers
+        # 2. Floor slabs, lobby/basement tint, windows (LOD), and non-overlapping floor labels
+        # Guarantee at least 15px vertical spacing between floor labels so zero text overlaps
+        label_step = max(1, math.ceil(15.0 / max(floor_h, 0.5)))
+        line_step = 1 if floor_h >= 6.0 else max(2, math.ceil(5.0 / max(floor_h, 0.5)))
+        special_floors = {min_f, max_f, lobby_floor}
+        special_ys = [floor_center_y(sf) for sf in special_floors]
+
+        # Highlight lobby & basement bands cleanly
+        if min_f < 0:
+            bsmt_top = floor_top_y(-1)
+            canvas.create_rectangle(
+                bldg_left + 2, bsmt_top, bldg_right - 2, bldg_bottom - 1,
+                fill=self.BUILDING_BASEMENT, outline="", tags="static",
+            )
+        lobby_y0 = floor_top_y(lobby_floor)
+        canvas.create_rectangle(
+            bldg_left + 2,
+            lobby_y0,
+            bldg_right - 2,
+            lobby_y0 + max(floor_h, 3.0),
+            fill=self.LOBBY_BG,
+            outline="",
+            tags="static",
+        )
+
         for fl in range(min_f, max_f + 1):
             y0 = floor_top_y(fl)
             y1 = y0 + floor_h
+            ymid = (y0 + y1) * 0.5
 
-            # Floor background tint
-            if fl == lobby_floor:
-                canvas.create_rectangle(
-                    bldg_left + 2, y0, bldg_right - 2, y1, fill=self.LOBBY_BG, outline=""
-                )
-            elif fl < 0:
-                canvas.create_rectangle(
-                    bldg_left + 2, y0, bldg_right - 2, y1, fill=self.BUILDING_BASEMENT, outline=""
+            # Floor slab line (spaced cleanly on 100+ floor towers)
+            if fl in special_floors or (fl - min_f) % line_step == 0:
+                canvas.create_line(
+                    bldg_left, y1, bldg_right, y1,
+                    fill="#64748b" if fl == lobby_floor else self.FLOOR_LINE,
+                    tags="static",
                 )
 
-            # Floor slab line
-            canvas.create_line(bldg_left, y1, bldg_right, y1, fill=self.FLOOR_LINE)
-
-            # Left facade: decorative building windows (or entrance door on lobby floor)
-            win_pad_y = max(2.5, floor_h * 0.2)
-            if fl == lobby_floor:
-                # Lobby glass entrance arch
-                canvas.create_rectangle(
-                    bldg_left + 12, y0 + win_pad_y, bldg_left + facade_w - 12, y1 - 1,
-                    fill="#fbbf24", outline="#f59e0b", width=1,
-                )
-            elif fl >= 0:
-                # Two office/apartment windows per floor
-                for w_i in range(2):
-                    wx0 = bldg_left + 8 + w_i * 20
-                    wx1 = wx0 + 13
+            # Left facade decorative windows only when floor height permits crisp drawing
+            if floor_h >= 12.0 and facade_w >= 40:
+                win_pad_y = max(2.0, floor_h * 0.22)
+                if fl == lobby_floor:
                     canvas.create_rectangle(
-                        wx0, y0 + win_pad_y, wx1, y1 - win_pad_y,
-                        fill=self.WINDOW_LIT, outline="#475569", width=1,
+                        bldg_left + 10, y0 + win_pad_y, bldg_left + facade_w - 10, y1 - 1,
+                        fill="#fbbf24", outline="#f59e0b", width=1, tags="static",
                     )
-            else:
-                # Basement parking label
+                elif fl >= 0:
+                    for w_i in range(2):
+                        wx0 = bldg_left + 7 + w_i * 16
+                        canvas.create_rectangle(
+                            wx0, y0 + win_pad_y, wx0 + 11, y1 - win_pad_y,
+                            fill=self.WINDOW_LIT, outline="#475569", width=1, tags="static",
+                        )
+                else:
+                    canvas.create_text(
+                        bldg_left + facade_w / 2, ymid,
+                        text="P", fill="#64748b", font=("Consolas", 7, "bold"), tags="static",
+                    )
+
+            # Non-overlapping floor axis label on the left of the building
+            draw_label = False
+            if fl in special_floors:
+                # Avoid colliding min_f / max_f with lobby_floor if adjacent on tall buildings
+                if fl == lobby_floor or abs(ymid - floor_center_y(lobby_floor)) >= 13.0:
+                    draw_label = True
+            elif (fl % label_step == 0) and all(abs(ymid - sy) >= 13.5 for sy in special_ys):
+                draw_label = True
+
+            if draw_label:
+                if fl == lobby_floor:
+                    label_text = f"L ({fl})"
+                    label_color = "#fbbf24"
+                elif fl < 0:
+                    label_text = f"B{abs(fl)} ({fl})"
+                    label_color = "#64748b"
+                else:
+                    label_text = f"קומה {fl}" if floor_h >= 14 else f"F{fl}"
+                    label_color = self.TEXT_MUTED
+
                 canvas.create_text(
-                    bldg_left + facade_w / 2, (y0 + y1) / 2,
-                    text="P", fill="#64748b", font=("Consolas", 8, "bold"),
+                    bldg_left - 7,
+                    ymid,
+                    text=label_text,
+                    anchor="e",
+                    fill=label_color,
+                    font=("Segoe UI", 8, "bold" if fl == lobby_floor else "normal"),
+                    tags="static",
                 )
 
-            # Floor label to the left of the building
-            if fl == lobby_floor:
-                label_text = f"L ({fl})"
-                label_color = "#fbbf24"
-            elif fl < 0:
-                label_text = f"B{abs(fl)} ({fl})"
-                label_color = "#64748b"
-            else:
-                label_text = f"קומה {fl}"
-                label_color = self.TEXT_MUTED
-
-            canvas.create_text(
-                bldg_left - 8,
-                (y0 + y1) / 2,
-                text=label_text,
-                anchor="e",
-                fill=label_color,
-                font=("Segoe UI", 8, "bold" if fl == lobby_floor else "normal"),
-            )
-
-        # 3. Elevator shafts, cars, and passengers riding INSIDE each car
+        # 3. Elevator shafts, consolidated unserved-zone rectangles, and dedicated ID badges
         shaft_centers: dict[str, float] = {}
+        shaft_bounds: dict[str, tuple[float, float]] = {}
+        id_font_size = 9 if shaft_slot_w >= 48 else (8 if shaft_slot_w >= 32 else 7)
+
         for idx, el in enumerate(elevators):
             cx = shafts_left + (idx + 0.5) * shaft_slot_w
-            shaft_centers[el.elevator_id] = cx
             sx0 = cx - shaft_w / 2
             sx1 = cx + shaft_w / 2
+            shaft_centers[el.elevator_id] = cx
+            shaft_bounds[el.elevator_id] = (sx0, sx1)
 
             # Shaft background
             canvas.create_rectangle(
                 sx0, bldg_top, sx1, bldg_bottom,
-                fill=self.SHAFT_BG, outline=self.BORDER, width=1,
+                fill=self.SHAFT_BG, outline=self.BORDER, width=1, tags="static",
             )
 
-            # Shade floors that this elevator does NOT serve (e.g., express skipped zone)
-            for fl in range(min_f, max_f + 1):
+            # Merge contiguous unserved floors into single rectangles (fast even at 100+ floors!)
+            fl = min_f
+            while fl <= max_f:
                 if fl not in el.floors:
-                    fy0 = floor_top_y(fl)
+                    run_start = fl
+                    while fl + 1 <= max_f and (fl + 1) not in el.floors:
+                        fl += 1
+                    run_end = fl
+                    ry0 = floor_top_y(run_end) + 1
+                    ry1 = floor_top_y(run_start) + floor_h - 1
                     canvas.create_rectangle(
-                        sx0 + 1, fy0 + 1, sx1 - 1, fy0 + floor_h - 1,
-                        fill=self.UNSERVED_BG, outline="",
+                        sx0 + 1, ry0, sx1 - 1, ry1,
+                        fill=self.UNSERVED_BG, outline="", tags="static",
                     )
-                    canvas.create_line(
-                        sx0 + 6, fy0 + floor_h / 2, sx1 - 6, fy0 + floor_h / 2,
-                        fill="#1e293b", dash=(2, 3),
-                    )
+                    if ry1 - ry0 >= 18:
+                        canvas.create_text(
+                            cx, (ry0 + ry1) / 2, text="—", fill="#1e293b",
+                            font=("Consolas", 8), tags="static",
+                        )
+                fl += 1
 
-            # Elevator ID badge on roof above shaft
+            # Elevator ID pill cleanly inside Roof Row 2
+            pill_half_w = min(shaft_w * 0.48, 26.0)
+            canvas.create_rectangle(
+                cx - pill_half_w, shaft_hdr_top + 2, cx + pill_half_w, bldg_top - 2,
+                fill="#0f172a", outline="#38bdf8", width=1, tags="static",
+            )
             canvas.create_text(
-                cx, bldg_top - 13, text=el.elevator_id, fill="#38bdf8",
-                font=("Consolas", 9, "bold"),
+                cx, (shaft_hdr_top + bldg_top) / 2,
+                text=el.elevator_id,
+                fill="#38bdf8",
+                font=("Consolas", id_font_size, "bold"),
+                tags="static",
             )
 
-            # Elevator car at exact continuous `current_floor`
-            car_y0 = floor_top_y(el.current_floor) + 1.5
-            car_y1 = car_y0 + max(15, floor_h - 3)
+        return {
+            "width": width,
+            "height": height,
+            "min_f": min_f,
+            "max_f": max_f,
+            "bldg_top": bldg_top,
+            "bldg_bottom": bldg_bottom,
+            "bldg_right": bldg_right,
+            "floor_h": floor_h,
+            "shafts_right": shafts_right,
+            "shaft_w": shaft_w,
+            "shaft_centers": shaft_centers,
+            "shaft_bounds": shaft_bounds,
+        }
+
+    def _render_canvas(self) -> None:
+        """Render the cached static building shell and lightweight dynamic cars/passengers."""
+        canvas = self.canvas
+        width = max(canvas.winfo_width(), 520)
+        height = max(canvas.winfo_height(), 460)
+
+        engine = self.controller.engine
+        building = engine.building
+        layout_key = (width, height, id(building))
+
+        if layout_key != self._static_layout_key:
+            self._layout_cache = self._render_static_background(width, height)
+            self._static_layout_key = layout_key
+
+        # Clear ONLY lightweight dynamic layer (cars, passengers, transfers)
+        canvas.delete("dynamic")
+
+        L = self._layout_cache
+        min_f: int = L["min_f"]
+        max_f: int = L["max_f"]
+        bldg_top: float = L["bldg_top"]
+        bldg_bottom: float = L["bldg_bottom"]
+        bldg_right: float = L["bldg_right"]
+        floor_h: float = L["floor_h"]
+        shafts_right: float = L["shafts_right"]
+        shaft_w: float = L["shaft_w"]
+        shaft_centers: dict[str, float] = L["shaft_centers"]
+        shaft_bounds: dict[str, tuple[float, float]] = L["shaft_bounds"]
+
+        def floor_top_y(floor_val: float) -> float:
+            return bldg_top + (max_f - floor_val) * floor_h
+
+        def floor_center_y(floor_val: float) -> float:
+            return floor_top_y(floor_val) + floor_h * 0.5
+
+        # 1. Dynamic elevator cars & passengers riding INSIDE each car
+        car_h = max(14.0, min(floor_h - 2.0, 36.0))
+        show_inside_stick_figs = floor_h >= 24.0 and shaft_w >= 46.0
+
+        for el in building.elevators:
+            cx = shaft_centers[el.elevator_id]
+            sx0, sx1 = shaft_bounds[el.elevator_id]
+
+            # Center car smoothly on exact continuous `current_floor`, clamped inside shaft
+            cy = floor_center_y(el.current_floor)
+            car_y0 = max(bldg_top + 1.0, min(bldg_bottom - car_h - 1.0, cy - car_h * 0.5))
+            car_y1 = car_y0 + car_h
             car_color = self.STATE_COLORS.get(el.state, "#3b82f6")
+
             canvas.create_rectangle(
-                sx0 + 3, car_y0, sx1 - 3, car_y1,
-                fill=car_color, outline="#ffffff", width=1.5,
+                sx0 + 2, car_y0, sx1 - 2, car_y1,
+                fill=car_color, outline="#ffffff", width=1.4, tags="dynamic",
             )
 
             # Open doors backdrop when DOORS_OPEN
             if el.state == "DOORS_OPEN":
-                door_gap = (sx1 - sx0 - 12) * 0.55
+                door_gap = max(6.0, (sx1 - sx0 - 10) * 0.55)
                 canvas.create_rectangle(
                     cx - door_gap / 2, car_y0 + 2, cx + door_gap / 2, car_y1 - 2,
-                    fill="#0b132b", outline="#67e8f9", width=1,
+                    fill="#0b132b", outline="#67e8f9", width=1, tags="dynamic",
                 )
 
-            # Draw stick-figure passengers riding INSIDE the elevator car!
-            riding_count = el.persons
-            if riding_count > 0:
-                visible_pax = min(riding_count, 5)
-                inner_w = (sx1 - sx0) - 18
-                spacing = inner_w / max(1, visible_pax)
-                for p_i in range(visible_pax):
-                    px = (sx0 + 9) + (p_i + 0.5) * spacing
+            arrow = {"UP": "▲", "DOWN": "▼", "DOORS_OPEN": "⇔"}.get(el.state, "•")
+            if show_inside_stick_figs:
+                # Draw stick-figure passengers inside the lower portion + clean occupancy tag at top
+                if el.persons > 0:
+                    visible_pax = min(el.persons, 4)
+                    inner_w = (sx1 - sx0) - 16
+                    spacing = inner_w / max(1, visible_pax)
+                    for p_i in range(visible_pax):
+                        px = (sx0 + 8) + (p_i + 0.5) * spacing
+                        self._draw_person(
+                            cx=px,
+                            foot_y=car_y1 - 2,
+                            height=max(9.0, (car_y1 - car_y0) * 0.58),
+                            color=self.PERSON_RIDE_COLOR,
+                            tags="dynamic",
+                        )
+                canvas.create_text(
+                    cx,
+                    car_y0 + 6,
+                    text=f"{arrow}{el.persons}/{el.max_persons}",
+                    fill="#ffffff",
+                    font=("Consolas", 7, "bold"),
+                    tags="dynamic",
+                )
+            else:
+                # Compact high-visibility car label directly inside car (zero external overlap!)
+                badge_txt = (
+                    f"{arrow}{el.persons}/{el.max_persons}"
+                    if shaft_w >= 40
+                    else f"{el.persons}"
+                )
+                canvas.create_text(
+                    cx,
+                    (car_y0 + car_y1) * 0.5,
+                    text=badge_txt,
+                    fill="#ffffff",
+                    font=("Consolas", 7, "bold"),
+                    tags="dynamic",
+                )
+
+        # 2. Waiting passengers in the right hallway (adaptive LOD so labels NEVER overlap)
+        waiting_by_floor = engine.get_waiting_calls_by_floor()
+        hallway_start_x = shafts_right + 12
+        hallway_avail_w = max(40.0, bldg_right - hallway_start_x - 8)
+
+        if floor_h >= 22.0:
+            for fl, waiting_calls in waiting_by_floor.items():
+                if not (min_f <= fl <= max_f):
+                    continue
+                foot_y = floor_top_y(fl) + floor_h - 2
+                max_icons = min(len(waiting_calls), max(1, int(hallway_avail_w // 28)))
+                step_x = min(30.0, max(20.0, (hallway_avail_w - 28) / max(1, max_icons)))
+                for i, call in enumerate(waiting_calls[:max_icons]):
+                    px = hallway_start_x + 8 + i * step_x
+                    badge = (
+                        f"{call.assigned_elevator or ''}→{call.dst}"
+                        if step_x >= 28 and floor_h >= 28
+                        else f"→{call.dst}"
+                    )
                     self._draw_person(
                         cx=px,
-                        foot_y=car_y1 - 2,
-                        height=max(10.0, (car_y1 - car_y0) * 0.72),
-                        color=self.PERSON_RIDE_COLOR,
+                        foot_y=foot_y,
+                        height=floor_h * 0.62,
+                        color=self.PERSON_WAIT_COLOR,
+                        label=badge,
+                        tags="dynamic",
                     )
-
-            # Compact occupancy + direction tag on top edge of car
-            arrow = {"UP": "▲", "DOWN": "▼", "DOORS_OPEN": "⇔"}.get(el.state, "•")
-            canvas.create_text(
-                cx,
-                car_y0 - 6 if car_y0 > bldg_top + 10 else car_y1 + 7,
-                text=f"{arrow} {el.persons}/{el.max_persons}",
-                fill="#e2e8f0",
-                font=("Consolas", 7, "bold"),
-            )
-
-        # 4. Waiting passengers standing on each floor in the right hallway
-        waiting_by_floor = engine.get_waiting_calls_by_floor()
-        hallway_start_x = shafts_right + 16
-        for fl, waiting_calls in waiting_by_floor.items():
-            if not (min_f <= fl <= max_f):
-                continue
-            foot_y = floor_top_y(fl) + floor_h - 2
-            max_icons = min(len(waiting_calls), 6)
-            step_x = min(26.0, max(16.0, (bldg_right - hallway_start_x - 32) / max(1, max_icons)))
-            for i, call in enumerate(waiting_calls[:max_icons]):
-                px = hallway_start_x + i * step_x
-                badge = f"{call.assigned_elevator or ''}→{call.dst}" if floor_h >= 22 else f"→{call.dst}"
-                self._draw_person(
-                    cx=px,
-                    foot_y=foot_y,
-                    height=floor_h * 0.68,
-                    color=self.PERSON_WAIT_COLOR,
-                    label=badge,
-                )
-            if len(waiting_calls) > max_icons:
-                canvas.create_text(
-                    hallway_start_x + max_icons * step_x + 4,
-                    foot_y - floor_h * 0.4,
-                    text=f"+{len(waiting_calls) - max_icons}",
-                    anchor="w",
+                if len(waiting_calls) > max_icons:
+                    canvas.create_text(
+                        hallway_start_x + 8 + max_icons * step_x + 4,
+                        foot_y - floor_h * 0.4,
+                        text=f"+{len(waiting_calls) - max_icons}",
+                        anchor="w",
+                        fill=self.PERSON_WAIT_COLOR,
+                        font=("Consolas", 8, "bold"),
+                        tags="dynamic",
+                    )
+        else:
+            # Compact tall-building mode: clean glowing hallway waiting bars + spaced count labels
+            last_label_y = -1e9
+            for fl in sorted(waiting_by_floor.keys(), reverse=True):
+                if not (min_f <= fl <= max_f):
+                    continue
+                waiting_calls = waiting_by_floor[fl]
+                ymid = floor_center_y(fl)
+                bar_h = max(3.0, min(floor_h - 1.0, 9.0))
+                bar_w = min(hallway_avail_w * 0.45, 8.0 + len(waiting_calls) * 8.0)
+                canvas.create_rectangle(
+                    hallway_start_x,
+                    ymid - bar_h * 0.5,
+                    hallway_start_x + bar_w,
+                    ymid + bar_h * 0.5,
                     fill=self.PERSON_WAIT_COLOR,
-                    font=("Consolas", 8, "bold"),
+                    outline="",
+                    tags="dynamic",
                 )
+                if abs(ymid - last_label_y) >= 12.0:
+                    sample = waiting_calls[0]
+                    extra = f" (+{len(waiting_calls) - 1})" if len(waiting_calls) > 1 else ""
+                    canvas.create_text(
+                        hallway_start_x + bar_w + 5,
+                        ymid,
+                        text=f"F{fl}: {len(waiting_calls)}→{sample.dst}{extra}",
+                        anchor="w",
+                        fill=self.PERSON_WAIT_COLOR,
+                        font=("Consolas", 7, "bold"),
+                        tags="dynamic",
+                    )
+                    last_label_y = ymid
 
-        # 5. Animated boarding (PICKUP -> IN) and exiting (DROPOFF -> OUT) passengers!
+        # 3. Animated boarding (PICKUP -> IN) and exiting (DROPOFF -> OUT) passengers
         now_sim = engine.current_time
         for tr in self.controller.active_transfers:
             if tr.elevator_id not in shaft_centers or not (min_f <= tr.floor <= max_f):
                 continue
             prog = tr.progress(now_sim)
             door_x = shaft_centers[tr.elevator_id]
-            hall_x = shafts_right + 28
-            foot_y = floor_top_y(tr.floor) + floor_h - 2
+            hall_x = shafts_right + 24
 
             if tr.direction == "IN":
-                # Walking from hallway INTO the open elevator doors
                 cur_x = hall_x + (door_x - hall_x) * prog
                 color = self.PERSON_ENTER_COLOR
-                tag = f"←נכנס"
+                tag_lbl = "←נכנס"
             else:
-                # Walking OUT of the elevator doors into the hallway
-                cur_x = door_x + (hall_x + 36 - door_x) * prog
+                cur_x = door_x + (hall_x + 30 - door_x) * prog
                 color = self.PERSON_EXIT_COLOR
-                tag = f"יצא→"
+                tag_lbl = "יצא→"
 
-            self._draw_person(
-                cx=cur_x,
-                foot_y=foot_y,
-                height=floor_h * 0.72,
-                color=color,
-                label=tag if floor_h >= 20 else None,
-            )
+            if floor_h >= 20.0:
+                foot_y = floor_top_y(tr.floor) + floor_h - 2
+                self._draw_person(
+                    cx=cur_x,
+                    foot_y=foot_y,
+                    height=floor_h * 0.66,
+                    color=color,
+                    label=tag_lbl if floor_h >= 28.0 else None,
+                    tags="dynamic",
+                )
+            else:
+                ymid = floor_center_y(tr.floor)
+                r = 3.5
+                canvas.create_oval(
+                    cur_x - r, ymid - r, cur_x + r, ymid + r,
+                    fill=color, outline="#ffffff", width=1, tags="dynamic",
+                )
 
     def _render_telemetry(self) -> None:
-        """Update metrics, per-elevator cards, and append any newly emitted events to the log."""
+        """Update metrics, per-elevator cards, and batch-append new events to the log."""
         tk = self._tk
         engine = self.controller.engine
         metrics = engine.get_metrics()
@@ -1210,25 +1705,36 @@ class ElevatorVisualizerGUI:
         for el in engine.building.elevators:
             lbl = self.elevator_labels.get(el.elevator_id)
             if lbl is not None:
+                q_preview = (
+                    f"{el.stop_queue[:6]}..." if len(el.stop_queue) > 6 else f"{el.stop_queue}"
+                )
                 lbl.configure(
                     text=(
-                        f"{el.elevator_id} | {el.state:<10} | floor {el.current_floor:5.2f} "
+                        f"{el.elevator_id} | {el.state:<10} | F{el.current_floor:5.1f} "
                         f"| pax {el.persons}/{el.max_persons}\n"
-                        f"   queue: {el.stop_queue}"
+                        f"   queue: {q_preview}"
                     )
                 )
 
-        # Append only new events since the last render
+        # Batch-append only newly emitted events and cap visible widget lines for zero lag
         all_records = engine.output_records
         if len(all_records) > self._logged_event_count:
+            new_records = all_records[self._logged_event_count :]
             self.event_text.configure(state=tk.NORMAL)
-            for rec in all_records[self._logged_event_count :]:
+            for rec in new_records:
                 ev = rec["event"]
                 line = (
                     f"{rec['time_s']:7.2f}s | {ev:<7} | {rec['request_id']:<6} "
                     f"| {rec['elevator_id']} | F{rec['floor']} ({rec['src']}→{rec['dst']})\n"
                 )
                 self.event_text.insert(tk.END, line, ev)
+
+            # Trim oldest lines from the visual log widget if above MAX_VISIBLE_LOG_LINES
+            total_lines = int(self.event_text.index("end-1c").split(".")[0])
+            if total_lines > self.MAX_VISIBLE_LOG_LINES:
+                excess = total_lines - self.MAX_VISIBLE_LOG_LINES
+                self.event_text.delete("1.0", f"{excess + 1}.0")
+
             self.event_text.see(tk.END)
             self.event_text.configure(state=tk.DISABLED)
             self._logged_event_count = len(all_records)
@@ -1552,6 +2058,8 @@ def launch_gui(
     mode: str = "LOCAL",
     esp32_endpoint: str | None = None,
     *,
+    esp32_timeout_s: float = 5.0,
+    fallback_to_local: bool = False,
     config_dict: dict | None = None,
     prompt_on_start: bool = False,
     setup_defaults: dict | None = None,
@@ -1623,7 +2131,12 @@ def launch_gui(
         def make_engine() -> SimulationEngine:
             building = Building(copy.deepcopy(frozen_cfg))
             fresh_calls = [Call(c.request_id, c.time_s, c.src, c.dst) for c in frozen_calls]
-            allocator = ElevatorAllocator(mode=mode, esp32_endpoint=esp32_endpoint)
+            allocator = ElevatorAllocator(
+                mode=mode,
+                esp32_endpoint=esp32_endpoint,
+                esp32_timeout_s=esp32_timeout_s,
+                fallback_to_local=fallback_to_local,
+            )
             return SimulationEngine(building=building, allocator=allocator, calls=fresh_calls, dt=dt)
 
         return PlaybackController(engine_factory=make_engine, initial_speed=spd)

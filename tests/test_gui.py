@@ -199,6 +199,32 @@ class TestPlaybackControllerAndGUI(unittest.TestCase):
         self.assertIn("כניסת נוסע", pickup_msg)
         self.assertIn("יציאת נוסע", dropoff_msg)
 
+    def test_advance_real_time_wall_time_budget_prevents_freeze(self) -> None:
+        """Respects max_wall_time_s cap per GUI frame while still producing exact deterministic output."""
+        building_ref = Building.from_json(self.config_path)
+        calls_src = RequestGenerator(building_ref, seed=42).generate(10, 60.0, "UP_PEAK")
+
+        # Reference unthrottled run
+        ref_ctrl = PlaybackController(
+            self._make_engine_factory(calls_src, dt=0.1), initial_speed=25.0
+        )
+        ref_ctrl.play()
+        while ref_ctrl.is_playing:
+            ref_ctrl.advance_real_time(0.05)
+
+        # Budget-capped run (tiny wall budget forces multiple UI frames, zero freeze)
+        budget_ctrl = PlaybackController(
+            self._make_engine_factory(calls_src, dt=0.1), initial_speed=25.0
+        )
+        budget_ctrl.play()
+        frames = 0
+        while budget_ctrl.is_playing:
+            budget_ctrl.advance_real_time(0.05, max_wall_time_s=0.0001)
+            frames += 1
+
+        self.assertGreater(frames, 10)
+        self.assertEqual(budget_ctrl.engine.output_records, ref_ctrl.engine.output_records)
+
 
 if __name__ == "__main__":
     unittest.main()

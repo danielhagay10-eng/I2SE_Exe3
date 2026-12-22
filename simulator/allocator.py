@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import json
 import math
+import time
+import urllib.error
+import urllib.request
+from typing import Callable
 
 from simulator.building import Building
-from simulator.call import Call
+from simulator.call import Call, _is_strict_int, _is_strict_number
 from simulator.elevator import Elevator
 
 
@@ -20,11 +25,15 @@ class ElevatorAllocator:
             4. Zone specialization opportunity cost (keeps broad connector elevators free
                for cross-zone trips whenever specialized local/express cars can serve a call).
             5. Capacity-aware peak occupancy checking (`max_persons`).
-        - `"ESP32"`: Reserved for the final hardware-in-the-loop phase (currently raises
-          `NotImplementedError` until the local simulator, generator, and GUI are verified).
+        - `"ESP32"`: Hardware-in-the-loop (HIL) mode communicating over WiFi HTTP+JSON with
+          an ESP32 microcontroller (or local HIL emulator). Transmits contract-compliant
+          `SimulationConfig`, `ElevatorState`, and `Request` JSON payloads, validates the
+          returned contract `Response` (`{"request_id", "elevator_id"}`), and enforces
+          Contract Rule 8 (serviceability) before updating simulator state.
     """
 
     _VALID_MODES = frozenset({"LOCAL", "ESP32"})
+    _RESPONSE_KEYS = frozenset({"request_id", "elevator_id"})
     # Large penalty applied only if an insertion would temporarily exceed `max_persons`,
     # ensuring feasible insertions always win while preventing crashes if all cars are full.
     _CAPACITY_OVERFLOW_PENALTY_S = 1_000_000.0
@@ -34,24 +43,72 @@ class ElevatorAllocator:
     _ZONE_SPECIALIZATION_WEIGHT_S = 12.0
 
     def __init__(
-        self, mode: str = "LOCAL", esp32_endpoint: str | None = None
+        self,
+        mode: str = "LOCAL",
+        esp32_endpoint: str | None = None,
+        *,
+        esp32_timeout_s: float = 5.0,
+        esp32_retries: int = 1,
+        fallback_to_local: bool = False,
+        transport: Callable[[str, str, dict | None, float], dict] | None = None,
     ) -> None:
         """Initialize the allocator in `"LOCAL"` or `"ESP32"` mode.
 
         Args:
             mode: Allocation execution mode (`"LOCAL"` or `"ESP32"`).
-            esp32_endpoint: Optional IP/port or BLE address used in `"ESP32"` mode.
+            esp32_endpoint: Base HTTP URL/host of the ESP32 controller when `mode == "ESP32"`
+                (e.g., `"http://192.168.1.50"` or `"http://127.0.0.1:8080"`).
+            esp32_timeout_s: Per-request HTTP timeout in seconds (`> 0`, default `5.0`).
+            esp32_retries: Number of retry attempts after a transient transport error (`>= 0`).
+            fallback_to_local: If True and ESP32 communication fails after retries, falls back
+                to `_allocate_local()` instead of raising `RuntimeError`.
+            transport: Optional custom transport callable `(method, url, payload, timeout_s) -> dict`
+                for mocked unit testing without network sockets.
 
         Raises:
-            ValueError: If `mode` is not `"LOCAL"` or `"ESP32"`.
+            ValueError: If `mode`, `esp32_endpoint`, `esp32_timeout_s`, or `esp32_retries` is invalid.
         """
         if mode not in self._VALID_MODES:
             raise ValueError(
                 f"Invalid allocator mode {mode!r}; expected one of {sorted(self._VALID_MODES)}."
             )
+        if not _is_strict_number(esp32_timeout_s) or esp32_timeout_s <= 0:
+            raise ValueError(
+                f"esp32_timeout_s must be a positive finite number, got {esp32_timeout_s!r}."
+            )
+        if not _is_strict_int(esp32_retries) or esp32_retries < 0:
+            raise ValueError(
+                f"esp32_retries must be a non-negative integer, got {esp32_retries!r}."
+            )
+
+        normalized_endpoint: str | None = None
+        if esp32_endpoint is not None:
+            if not isinstance(esp32_endpoint, str) or not esp32_endpoint.strip():
+                raise ValueError("esp32_endpoint must be a non-empty string when provided.")
+            cleaned = esp32_endpoint.strip().rstrip("/")
+            if "://" not in cleaned:
+                cleaned = f"http://{cleaned}"
+            normalized_endpoint = cleaned
+
+        if mode == "ESP32" and normalized_endpoint is None:
+            raise ValueError(
+                "ESP32 mode requires a non-empty esp32_endpoint (e.g., 'http://192.168.1.50')."
+            )
 
         self.mode: str = mode
-        self.esp32_endpoint: str | None = esp32_endpoint
+        self.esp32_endpoint: str | None = normalized_endpoint
+        self.esp32_timeout_s: float = float(esp32_timeout_s)
+        self.esp32_retries: int = esp32_retries
+        self.fallback_to_local: bool = bool(fallback_to_local)
+        self._transport: Callable[[str, str, dict | None, float], dict] = (
+            transport if transport is not None else self._http_json_request
+        )
+
+        # HIL session state & telemetry
+        self._synced_building_id: int | None = None
+        self.esp32_request_count: int = 0
+        self.esp32_fallback_count: int = 0
+        self.esp32_last_latency_ms: float | None = None
 
     @staticmethod
     def _initial_time_offset(elevator: Elevator) -> float:
@@ -519,6 +576,204 @@ class ElevatorAllocator:
 
         return best_elevator.elevator_id
 
+    @staticmethod
+    def _http_json_request(
+        method: str,
+        url: str,
+        payload: dict | None,
+        timeout_s: float,
+    ) -> dict:
+        """Send an HTTP JSON request to the ESP32 endpoint using Python's stdlib urllib.
+
+        Args:
+            method: HTTP method (`"GET"` or `"POST"`).
+            url: Full target URL (e.g., `"http://192.168.1.50/allocate"`).
+            payload: Optional JSON-serializable request body dictionary.
+            timeout_s: Socket timeout in seconds.
+
+        Returns:
+            Decoded JSON response object (`dict`).
+
+        Raises:
+            RuntimeError: On HTTP error status, network failure, timeout, or invalid JSON body.
+        """
+        data_bytes = (
+            json.dumps(payload, separators=(",", ":")).encode("utf-8")
+            if payload is not None
+            else None
+        )
+        headers = {"Accept": "application/json"}
+        if data_bytes is not None:
+            headers["Content-Type"] = "application/json; charset=utf-8"
+
+        req = urllib.request.Request(
+            url=url,
+            data=data_bytes,
+            headers=headers,
+            method=method.upper(),
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                status = getattr(resp, "status", 200)
+                raw_body = resp.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
+            raise RuntimeError(
+                f"ESP32 HTTP {exc.code} from {url}: {detail}"
+            ) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise RuntimeError(
+                f"ESP32 connection failed for {url}: {exc}"
+            ) from exc
+
+        if not (200 <= status < 300):
+            raise RuntimeError(f"ESP32 returned unexpected HTTP status {status} from {url}.")
+
+        try:
+            parsed = json.loads(raw_body)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(
+                f"ESP32 returned malformed JSON from {url}: {exc}"
+            ) from exc
+
+        if not isinstance(parsed, dict):
+            raise RuntimeError(
+                f"ESP32 JSON response from {url} must be an object, got {type(parsed).__name__}."
+            )
+        return parsed
+
+    def _request_esp32(
+        self,
+        path: str,
+        *,
+        method: str = "POST",
+        payload: dict | None = None,
+    ) -> dict:
+        """Invoke an ESP32 HTTP endpoint with configured retries on transient errors."""
+        if not self.esp32_endpoint:
+            raise ValueError("esp32_endpoint is not configured.")
+
+        url = f"{self.esp32_endpoint}/{path.lstrip('/')}"
+        last_error: Exception | None = None
+        for attempt in range(self.esp32_retries + 1):
+            try:
+                return self._transport(method, url, payload, self.esp32_timeout_s)
+            except (RuntimeError, TimeoutError, OSError) as exc:
+                last_error = exc
+                if attempt >= self.esp32_retries:
+                    break
+
+        raise RuntimeError(
+            f"ESP32 request {method} {url} failed after {self.esp32_retries + 1} attempt(s): "
+            f"{last_error}"
+        ) from last_error
+
+    def check_esp32_health(self) -> dict:
+        """Query `GET /health` on the configured ESP32 endpoint to verify connectivity."""
+        return self._request_esp32("/health", method="GET", payload=None)
+
+    def sync_esp32_config(self, building: Building) -> dict:
+        """Push the validated contract `SimulationConfig` JSON to `POST /config` on the ESP32."""
+        response = self._request_esp32(
+            "/config",
+            method="POST",
+            payload=building.to_config_dict(),
+        )
+        self._synced_building_id = id(building)
+        return response
+
+    @staticmethod
+    def build_esp32_allocate_payload(
+        building: Building,
+        call: Call,
+        current_time: float | None = None,
+    ) -> dict:
+        """Build the strict contract HIL allocation payload for `POST /allocate`.
+
+        Embeds:
+            - `"request"`: Strict contract `Request` JSON (`{"request_id", "time_s", "src", "dst"}`).
+            - `"states"`: List of strict contract `ElevatorState` JSON snapshots for all elevators.
+        """
+        effective_time = call.time_s if current_time is None else float(current_time)
+        if not _is_strict_number(effective_time) or effective_time < 0:
+            raise ValueError(
+                f"current_time must be a non-negative finite number, got {effective_time!r}."
+            )
+        return {
+            "request": call.to_request_dict(),
+            "states": building.get_all_snapshots(
+                time_s=effective_time, include_sensors=True
+            ),
+        }
+
+    @classmethod
+    def validate_esp32_response(
+        cls,
+        response: object,
+        call: Call,
+        capable_elevators: list[Elevator],
+    ) -> str:
+        """Validate a contract `Response` JSON object returned by the ESP32 allocator.
+
+        Enforces:
+            - Exact keys `{"request_id", "elevator_id"}` (`additionalProperties: false`).
+            - `request_id` matches `call.request_id`.
+            - `elevator_id` is a non-empty string belonging to `capable_elevators` (Rule 8).
+
+        Returns:
+            Validated `elevator_id` string.
+
+        Raises:
+            ValueError: If any schema or semantic contract rule is violated.
+        """
+        if not isinstance(response, dict):
+            raise ValueError(
+                f"ESP32 Response must be a JSON object, got {type(response).__name__}."
+            )
+
+        keys = set(response.keys())
+        missing = cls._RESPONSE_KEYS - keys
+        extra = keys - cls._RESPONSE_KEYS
+        if missing:
+            raise ValueError(
+                f"ESP32 Response missing required keys: {sorted(missing)}."
+            )
+        if extra:
+            raise ValueError(
+                f"ESP32 Response contains forbidden extra keys: {sorted(extra)}."
+            )
+
+        resp_req_id = response["request_id"]
+        resp_el_id = response["elevator_id"]
+        if not isinstance(resp_req_id, str) or resp_req_id != call.request_id:
+            raise ValueError(
+                f"ESP32 Response request_id mismatch: expected {call.request_id!r}, "
+                f"got {resp_req_id!r}."
+            )
+        if not isinstance(resp_el_id, str) or len(resp_el_id) < 1:
+            raise ValueError(
+                f"ESP32 Response elevator_id must be a non-empty string, got {resp_el_id!r}."
+            )
+
+        capable_ids = {e.elevator_id for e in capable_elevators}
+        if resp_el_id not in capable_ids:
+            raise ValueError(
+                f"ESP32 assigned elevator {resp_el_id!r} which cannot serve call "
+                f"{call.request_id!r} ({call.src} -> {call.dst}); eligible: {sorted(capable_ids)}."
+            )
+
+        return resp_el_id
+
+    def _apply_assignment_to_elevator(self, elevator: Elevator, call: Call) -> str:
+        """Attach `call` to `elevator` using the optimal motion-consistent stop queue."""
+        _, optimal_queue, positions = self._evaluate_candidates(elevator, call)
+        if positions is not None:
+            elevator.add_call(call, insert_positions=positions)
+        else:
+            elevator.add_call(call)
+            elevator.stop_queue = list(optimal_queue)
+        return elevator.elevator_id
+
     def _allocate_esp32(
         self,
         building: Building,
@@ -526,18 +781,35 @@ class ElevatorAllocator:
         call: Call,
         current_time: float | None,
     ) -> str:
-        """Placeholder for ESP32 hardware-in-the-loop allocation (deferred to final phase).
+        """Delegate elevator selection to an ESP32 microcontroller over WiFi HTTP+JSON.
 
-        Will transmit `Request` and `ElevatorState` JSON payloads to `self.esp32_endpoint`
-        and validate the returned contract `Response` (`{"request_id", "elevator_id"}`).
+        Synchronizes `SimulationConfig` once per building via `POST /config`, transmits
+        strict contract `Request` + `ElevatorState` snapshots to `POST /allocate`, validates
+        the returned contract `Response` (`{"request_id", "elevator_id"}`) against Rule 8,
+        and updates the selected elevator's queue in the PC simulator.
 
-        Raises:
-            NotImplementedError: Always, until ESP32 integration phase is implemented.
+        If `self.fallback_to_local` is True and transport/timeout errors occur, falls back
+        transparently to `_allocate_local()`.
         """
-        raise NotImplementedError(
-            "ESP32 allocation mode is deferred until the local simulator, request generator, "
-            "and GUI are complete and verified end-to-end."
-        )
+        payload = self.build_esp32_allocate_payload(building, call, current_time)
+        start_s = time.perf_counter()
+
+        try:
+            if self._synced_building_id != id(building):
+                self.sync_esp32_config(building)
+            response = self._request_esp32("/allocate", method="POST", payload=payload)
+        except RuntimeError:
+            if self.fallback_to_local:
+                self.esp32_fallback_count += 1
+                return self._allocate_local(capable_elevators, call)
+            raise
+
+        self.esp32_last_latency_ms = (time.perf_counter() - start_s) * 1000.0
+        self.esp32_request_count += 1
+
+        chosen_id = self.validate_esp32_response(response, call, capable_elevators)
+        chosen_elevator = building.get_elevator(chosen_id)
+        return self._apply_assignment_to_elevator(chosen_elevator, call)
 
     def allocate(
         self,
@@ -560,8 +832,9 @@ class ElevatorAllocator:
             String `elevator_id` of the assigned elevator (e.g., `"E1"`).
 
         Raises:
-            ValueError: If no elevator in `building` can serve both `call.src` and `call.dst`.
-            NotImplementedError: If `self.mode == "ESP32"`.
+            ValueError: If no elevator in `building` can serve both `call.src` and `call.dst`,
+                or if an ESP32 response violates the shared JSON contract / Rule 8.
+            RuntimeError: If ESP32 communication fails and `fallback_to_local` is False.
         """
         capable = building.get_capable_elevators(call.src, call.dst)
         if not capable:

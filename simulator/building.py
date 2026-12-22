@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 from pathlib import Path
 
@@ -130,6 +131,7 @@ class Building:
             elevators_by_id[elevator.elevator_id] = elevator
 
         # Store validated attributes
+        self._raw_config: dict = copy.deepcopy(config)
         self.seed: int = seed
         self.name: str = name
         self.address: str | None = address
@@ -412,6 +414,14 @@ class Building:
             for elevator in self.elevators
             if elevator.can_serve(src) and elevator.can_serve(dst)
         ]
+
+    def to_config_dict(self) -> dict:
+        """Return a deep copy of the validated contract `SimulationConfig` dictionary.
+
+        Suitable for JSON serialization (e.g., transmitting static building and elevator
+        parameters to an ESP32 hardware allocator over WiFi/BLE).
+        """
+        return copy.deepcopy(self._raw_config)
 
     def get_all_snapshots(
         self, time_s: float, include_sensors: bool = True

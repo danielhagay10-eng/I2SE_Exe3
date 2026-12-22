@@ -71,4 +71,30 @@ To ensure cross-compatibility across simulators, request generators, allocation 
                          +-----------------------+
 ```
 
-```
+---
+
+## 3. Allocation Algorithm Design (Destination Dispatch)
+
+When an online request $r_j = (\text{request\_id}_j, t_j, \text{src}_j, \text{dst}_j)$ arrives, `ElevatorAllocator` selects an elevator $e^* \in E$ and updates its stop queue using a five-stage heuristic designed to minimize marginal system time while remaining lightweight enough for an ESP32 microcontroller:
+
+1. **Serviceability Filter (Contract Rule 8):** Restrict candidates to $E_{\text{cap}} = \{e \in E \mid \text{src}_j \in F_e \land \text{dst}_j \in F_e\}$.
+2. **Real-Time Schedule Simulation:** For each candidate stop queue $Q'$, simulate exact arrival/dropoff timestamps using constant-acceleration kinematics ($t_{\text{travel}}(d)$), remaining door-open/close timers (`state == "DOORS_OPEN"`), in-flight leg remainders, and multi-passenger boarding/exiting durations (`boarding_time_s.mean`).
+3. **Zigzag-Free Queue Optimization (LOOK / SCAN + Bounded Pairwise Insertion):**
+   * Generate monotonic **LOOK / SCAN** re-sequenced candidates (`O(m log m)`) respecting strict pickup-before-dropoff precedence and the elevator's active travel direction.
+   * Combine with bounded pairwise `(src, dst)` insertion search (capped at queue length 22 for deterministic latency).
+   * Reject candidates that violate **motion consistency** (abrupt mid-flight reversal against active travel).
+4. **Marginal System Time Objective & Constraints:**
+   * Compute the true marginal cost: the new passenger's predicted total system time plus the added delay imposed on every already-assigned passenger on that elevator.
+   * **Capacity Penalty:** Add a large overflow penalty ($10^6\text{ s}$) if peak predicted occupancy along $Q'$ exceeds `max_persons`, preventing avoidable full-car rejections.
+   * **Zone Specialization Opportunity Cost:** When both specialized express/local elevators and a broad all-floor connector can serve a trip, add a proportional opportunity cost (`12.0 s * extra_floor_ratio`) to the broader car so connector cars remain available for cross-zone requests.
+5. **Deterministic Tie-Breaking:** Select the candidate minimizing `(round(effective_cost, 9), len(active_calls), elevator_id)`.
+
+---
+
+## 4. ESP32 Hardware-in-the-Loop (HIL) Protocol
+
+In `"ESP32"` mode, the PC simulator offloads allocation decisions to an ESP32 microcontroller over WiFi HTTP+JSON (implemented in Arduino C++ under `esp32/elevator_allocator_esp32/` and MicroPython under `esp32/micropython/`, plus a local PC HIL emulator at `esp32/esp32_mock_server.py`):
+
+* `GET /health` — Verifies ESP32 reachability and configuration status.
+* `POST /config` — Synchronizes the validated `SimulationConfig` JSON once per building.
+* `POST /allocate` — Transmits `{"request": <Contract Request>, "states": [<Contract ElevatorState>, ...]}` and receives a strict contract `Response` (`{"request_id", "elevator_id"}`). The PC simulator strictly validates schema conformance and Rule 8 before updating the chosen elevator's stop queue, with configurable retries and optional `--esp32-fallback` to local allocation on disconnect.

@@ -93,6 +93,8 @@ Encapsulates `SimulationConfig` (`seed` + `building`) and validates all building
 ### Public Methods
 * `__init__(self, config: dict) -> None` — Strictly parses and validates a `SimulationConfig` dict (including all Section 13 rules).
 * `from_json(cls, json_path: str) -> "Building"` — Factory method to load and validate `SimulationConfig` from a JSON file.
+* `create_custom_config(cls, num_floors: int, num_elevators: int, ...) -> dict` — Dynamically builds a contract-compliant `SimulationConfig` dict with optional local/express/connector zoning.
+* `to_config_dict(self) -> dict` — Returns a deep copy of the validated `SimulationConfig` dict (used to synchronize static building specs to the ESP32 via `POST /config`).
 * `get_elevator(self, elevator_id: str) -> Elevator` — Retrieves an elevator instance by string ID.
 * `get_capable_elevators(self, src: int, dst: int) -> list[Elevator]` — Returns all elevators that serve both `src` and `dst`.
 * `get_all_snapshots(self, time_s: float) -> list[dict]` — Collects strict `ElevatorState` snapshots from all elevators.
@@ -104,12 +106,20 @@ Computes the optimal `elevator_id: str` for an incoming `Call`, supporting both 
 
 ### Attributes
 * `mode: str` — `"LOCAL"` or `"ESP32"`.
-* `esp32_endpoint: str | None` — IP/port or BLE address when running in `"ESP32"` mode.
+* `esp32_endpoint: str | None` — Normalized HTTP base URL of the ESP32 controller when running in `"ESP32"` mode.
+* `esp32_timeout_s: float` — Per-request HTTP timeout in seconds (`> 0`, default `5.0`).
+* `esp32_retries: int` — Number of retry attempts on transient network/timeout errors (`>= 0`, default `1`).
+* `fallback_to_local: bool` — Optional fallback to `_allocate_local()` when ESP32 communication fails after retries.
+* `esp32_request_count: int` / `esp32_fallback_count: int` / `esp32_last_latency_ms: float | None` — Live HIL session telemetry.
 
 ### Public Methods
-* `__init__(self, mode: str = "LOCAL", esp32_endpoint: str | None = None) -> None`
+* `__init__(self, mode: str = "LOCAL", esp32_endpoint: str | None = None, *, esp32_timeout_s: float = 5.0, esp32_retries: int = 1, fallback_to_local: bool = False, transport: Callable | None = None) -> None`
 * `allocate(self, building: Building, call: Call, current_time: float | None = None) -> str` — Dispatches to `_allocate_local` or `_allocate_esp32`, validates that the returned `elevator_id` serves both `call.src` and `call.dst`, and returns `elevator_id`.
 * `compute_marginal_cost(self, elevator: Elevator, call: Call) -> tuple[float, list[int]]` — Evaluates the best insertion of `(call.src, call.dst)` into `elevator.stop_queue` and returns `(added_system_time, optimal_queue)`.
+* `check_esp32_health(self) -> dict` — Calls `GET /health` on `esp32_endpoint`.
+* `sync_esp32_config(self, building: Building) -> dict` — Pushes `building.to_config_dict()` to `POST /config`.
+* `build_esp32_allocate_payload(building: Building, call: Call, current_time: float | None = None) -> dict` — Constructs the strict contract `{"request", "states"}` JSON payload.
+* `validate_esp32_response(cls, response: object, call: Call, capable_elevators: list[Elevator]) -> str` — Enforces strict `Response` schema (`additionalProperties: false`), `request_id` match, and Contract Rule 8.
 
 ---
 
@@ -144,3 +154,9 @@ Coordinates the simulation clock, deterministic RNG (`building.seed`), request d
 * `run(self, on_tick: callable = None) -> dict` — Executes the full simulation loop until all calls are served; supports optional GUI callback per tick and returns summary metrics.
 * `export_output(self, output_path: str) -> None` — Writes UTF-8 `output.csv` with exact header `request_id,time_s,src,dst,elevator_id,event,floor` (3 rows per completed request).
 * `get_metrics(self) -> dict` — Computes total/average waiting time (`PICKUP - ASSIGN`), ride time (`DROPOFF - PICKUP`), and total system time (`DROPOFF - ASSIGN`).
+
+---
+
+## 7. `PlaybackController` & `ElevatorVisualizerGUI` (`simulator/gui.py`)
+Provides a pure-Python, time-ratio-preserving playback controller (`PlaybackController`, `0.25x`–`50x`) and an interactive Tkinter building visualizer (`ElevatorVisualizerGUI`) supporting live building/elevator reconfiguration, animated boarding/exiting transfers (`PassengerTransfer`), real-time Hebrew explanations, live metrics, and one-click `output.csv` export.
+

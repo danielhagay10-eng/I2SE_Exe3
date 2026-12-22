@@ -90,6 +90,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"Destination path for contract output.csv (default: {DEFAULT_OUTPUT_PATH}).",
     )
     parser.add_argument(
+        "--export-excel",
+        type=Path,
+        default=None,
+        help="Optional destination path to export a multi-sheet per-elevator Excel (.xlsx) report.",
+    )
+    parser.add_argument(
         "--num-calls",
         type=int,
         default=50,
@@ -129,7 +135,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--esp32-endpoint",
         type=str,
         default=None,
-        help="ESP32 endpoint URL/address when running with --mode ESP32.",
+        help="ESP32 endpoint URL/address when running with --mode ESP32 (e.g. http://192.168.1.50).",
+    )
+    parser.add_argument(
+        "--esp32-timeout",
+        type=float,
+        default=5.0,
+        help="HTTP timeout in seconds for ESP32 allocator requests (default: 5.0).",
+    )
+    parser.add_argument(
+        "--esp32-fallback",
+        action="store_true",
+        help="Fall back to LOCAL allocator if the ESP32 endpoint is unreachable or times out.",
     )
     parser.add_argument(
         "--generate-only",
@@ -216,6 +233,8 @@ def run_simulation_cli(args: argparse.Namespace) -> dict:
             output_path=args.output,
             mode=args.mode,
             esp32_endpoint=args.esp32_endpoint,
+            esp32_timeout_s=args.esp32_timeout,
+            fallback_to_local=args.esp32_fallback,
             prompt_on_start=True,
             setup_defaults={
                 "num_calls": args.num_calls,
@@ -287,6 +306,8 @@ def run_simulation_cli(args: argparse.Namespace) -> dict:
             output_path=args.output,
             mode=args.mode,
             esp32_endpoint=args.esp32_endpoint,
+            esp32_timeout_s=args.esp32_timeout,
+            fallback_to_local=args.esp32_fallback,
             setup_defaults={
                 "num_floors": len(building.floors),
                 "min_floor": building.min_floor,
@@ -301,10 +322,18 @@ def run_simulation_cli(args: argparse.Namespace) -> dict:
         )
 
     # 3b. Headless simulation engine and export contract output.csv
-    allocator = ElevatorAllocator(mode=args.mode, esp32_endpoint=args.esp32_endpoint)
+    allocator = ElevatorAllocator(
+        mode=args.mode,
+        esp32_endpoint=args.esp32_endpoint,
+        esp32_timeout_s=args.esp32_timeout,
+        fallback_to_local=args.esp32_fallback,
+    )
     engine = SimulationEngine(building=building, allocator=allocator, calls=calls, dt=args.dt)
     metrics = engine.run()
     engine.export_output(args.output)
+    if args.export_excel is not None:
+        excel_path = engine.export_excel_report(args.export_excel)
+        print(f"Exported per-elevator Excel report -> {excel_path}")
 
     print(format_metrics_report(building, metrics, args.output, requests_source))
     return metrics

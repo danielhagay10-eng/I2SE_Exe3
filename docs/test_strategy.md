@@ -21,8 +21,8 @@ All tests verify strict conformance to the shared class contract (`data/elevator
 | Level | Scope | Location | Goal |
 | :--- | :--- | :--- | :--- |
 | **Unit Tests** | Single class/module in isolation | `tests/test_<module>.py` | Verify attributes, calculations, state transitions, edge cases, and contract validation. |
-| **Integration Tests** | Multi-class workflows (`Building` + `Allocator` + `SimulationEngine`) | `tests/test_integration.py` (planned) | Verify full end-to-end simulation runs on `data/building_config.json`, valid `output.csv` (3 rows/request), and accurate aggregate metrics. |
-| **Protocol / HIL Tests** | JSON payloads & ESP32 allocator interface (mocked transport) | `tests/test_esp32_protocol.py` (planned) | Verify strict `Request` / `Response` / `ElevatorState` schemas (`additionalProperties: false`), timeouts, and error handling without physical hardware. |
+| **Integration Tests** | Multi-class workflows (`Building` + `Allocator` + `SimulationEngine`) | `tests/test_simulation_engine.py`, `tests/test_main.py` | Verify full end-to-end simulation runs on `data/building_config.json`, valid `output.csv` (3 rows/request), and accurate aggregate metrics. |
+| **Protocol / HIL Tests** | JSON payloads & ESP32 allocator interface (mocked transport & HTTP loopback) | `tests/test_esp32_protocol.py` | Verify strict `SimulationConfig` / `Request` / `Response` / `ElevatorState` schemas (`additionalProperties: false`), Rule 8, retries, timeouts, fallback, and HTTP HIL emulator end-to-end runs. |
 
 ---
 
@@ -49,6 +49,7 @@ python run_tests.py request_generator
 python run_tests.py simulation_engine
 python run_tests.py main
 python run_tests.py gui
+python run_tests.py esp32_protocol
 
 # Run multiple modules at once
 python run_tests.py call elevator
@@ -156,12 +157,12 @@ Covers `simulator/building.py` against Contract `SimulationConfig`, `Building`, 
 
 ### 4.4 `ElevatorAllocator` — `tests/test_allocator.py` (Implemented — 14 tests)
 
-Covers `simulator/allocator.py` (`"LOCAL"` LOOK/SCAN + pairwise marginal-cost heuristic, motion consistency, zone specialization + `"ESP32"` deferred stub) and `data/skyscraper_100.json`.
+Covers `simulator/allocator.py` (`"LOCAL"` LOOK/SCAN + pairwise marginal-cost heuristic, motion consistency, zone specialization + `"ESP32"` endpoint validation) and `data/skyscraper_100.json`.
 
 | Test Case | Category | Description | Expected Behavior |
 | :--- | :--- | :--- | :--- |
 | `test_init_valid_modes_and_invalid_mode_raises` | Validation | Tests `"LOCAL"`, `"ESP32"` initialization, `repr()`, and invalid mode `"CLOUD"`. | Accepts valid modes; raises `ValueError` for invalid mode. |
-| `test_allocate_esp32_raises_not_implemented` | Stub / HIL | Calls `allocate()` in `"ESP32"` mode (deferred to final phase). | Raises `NotImplementedError`. |
+| `test_esp32_mode_requires_endpoint` | Validation / HIL | Constructs `ElevatorAllocator(mode="ESP32")` with `None` or blank endpoint. | Raises `ValueError` requiring a valid `esp32_endpoint`. |
 | `test_allocate_respects_serviceability_rule8` | Contract Validation | Competes distant full-range `E1` vs nearby express `E2` on `(0->5)` and `(0->15)`. | Routes `(0->5)` to `E1` (only eligible car) and `(0->15)` to `E2`. |
 | `test_allocate_unserviceable_call_raises` | Contract Validation | Attempts to allocate a call (`0->99`) served by no elevator (Rules 6 & 8). | Raises `ValueError`. |
 | `test_allocate_prefers_closer_idle_elevator` | Optimization | Competes two idle cars at floors `0` and `10` for calls starting at `9` and `1`. | Assigns each call to the nearer idle elevator. |
@@ -223,13 +224,13 @@ Covers `main.py` end-to-end CLI workflows (`--config`, `--floors`, `--elevators`
 | `test_main_end_to_end_generate_and_simulate` | Integration / CLI | Runs full CLI generation + simulation + export (`10` `UP_PEAK` calls). | Returns exit code `0`, writes valid `requests.csv` (10 rows) and `output.csv` (30 rows), prints report. |
 | `test_main_generate_only_creates_requests_without_output` | CLI Mode | Runs `--generate-only` with `8` calls. | Returns `0`, writes `requests.csv`, does not create `output.csv`. |
 | `test_main_with_existing_requests_csv` | Interoperability | Runs `--requests` on a pre-existing contract `requests.csv`. | Returns `0`, simulates exact loaded requests, writes 6 `output.csv` rows. |
-| `test_main_invalid_flags_and_missing_config_return_nonzero` | Error Handling | Tests missing config path, `--generate-only` + `--requests` conflict, and `--mode ESP32`. | Returns exit code `1` cleanly without unhandled exceptions. |
+| `test_main_invalid_flags_and_missing_config_return_nonzero` | Error Handling | Tests missing config path, `--generate-only` + `--requests` conflict, and `--mode ESP32` without `--esp32-endpoint`. | Returns exit code `1` cleanly without unhandled exceptions. |
 | `test_main_custom_floors_and_elevators_cli` | Dynamic CLI | Runs `--floors 30 --elevators 4 --num-calls 12` without a JSON file. | Returns `0`, builds 30-floor/4-elevator tower, writes valid `output.csv`. |
 | `test_main_floors_and_config_conflict_returns_error` | CLI Validation | Combines `--config` with `--floors`. | Returns exit code `1` cleanly. |
 
 ---
 
-### 4.8 `PlaybackController` & GUI Integration — `tests/test_gui.py` (Implemented — 9 tests)
+### 4.8 `PlaybackController` & GUI Integration — `tests/test_gui.py` (Implemented — 10 tests)
 
 Covers `simulator/gui.py` (`PlaybackController` exact time-ratio speed scaling, stepping, reset, waiting queues, boarding/exiting transfer animations, Hebrew status formatting) and `--gui` CLI flags in `main.py`.
 
@@ -244,11 +245,39 @@ Covers `simulator/gui.py` (`PlaybackController` exact time-ratio speed scaling, 
 | `test_main_gui_conflict_with_generate_only_returns_error` | CLI Validation | Runs `main(["--gui", "--generate-only"])`. | Returns exit code `1` cleanly. |
 | `test_passenger_transfers_spawn_on_pickup_and_dropoff_and_prune` | Animation / State | Verifies `IN`/`OUT` `PassengerTransfer` entries spawn on `PICKUP`/`DROPOFF`, normalize progress in `[0,1]`, and prune after duration. | Both `"IN"` and `"OUT"` transfers observed; progress bounded cleanly. |
 | `test_describe_event_hebrew_for_all_event_types` | Localization / UI | Calls `describe_event_hebrew()` for `ASSIGN`, `PICKUP`, and `DROPOFF`. | Produces clear Hebrew explanation strings containing elevator/event details. |
+| `test_advance_real_time_wall_time_budget_prevents_freeze` | UI Responsiveness | Runs `advance_real_time()` with `max_wall_time_s=0.0001` at `25x` and compares with unthrottled run. | Yields across frames smoothly while producing bit-for-bit identical `output_records`. |
 
 ---
 
-### 4.9 Planned Modules
+### 4.9 ESP32 Protocol & HIL — `tests/test_esp32_protocol.py` (Implemented — 12 tests)
 
-| Module | Planned Test File | Status | Focus Areas |
+Covers `simulator/allocator.py` (`"ESP32"` mode), `Building.to_config_dict()`, `esp32/esp32_mock_server.py` (`EmbeddedAllocatorCore` + HTTP server), and `main.py --mode ESP32` end-to-end integration.
+
+| Test Case | Category | Description | Expected Behavior |
 | :--- | :--- | :--- | :--- |
-| ESP32 Protocol / HIL | `tests/test_esp32_protocol.py` | Planned (Final Phase) | Mocked WiFi/BLE transport, strict `Request`/`Response`/`ElevatorState` exchange, timeouts & fallback. |
+| `test_esp32_init_validation_and_url_normalization` | Validation | Normalizes bare host/trailing slash and tests missing endpoint, non-positive timeout, and negative retries. | Normalizes `" 192.168.1.50/ "` -> `"http://192.168.1.50"`; raises `ValueError` on invalid settings. |
+| `test_building_to_config_dict_roundtrip_and_isolation` | Serialization | Exports `SimulationConfig` via `to_config_dict()`, mutates the copy, and reconstructs a `Building`. | Deep-copy isolation preserved; rebuilt `Building` matches original config. |
+| `test_build_allocate_payload_strict_contract_schemas` | Contract Schema | Builds `POST /allocate` payload and round-trips through JSON. | Contains strict `Request` and `ElevatorState` dicts (`additionalProperties: false`, no `load_kg`). |
+| `test_validate_esp32_response_contract_and_rule8` | Contract Validation | Validates valid `Response`, extra/missing keys, mismatched `request_id`, unknown ID, and Rule 8 violation (`E2` on floor 5). | Accepts only valid serviceable `Response`; raises `ValueError` on every violation. |
+| `test_http_json_request_handles_success_errors_and_bad_json` | HTTP Transport | Mocks `urllib.request.urlopen` for POST JSON success, HTTP 500 `HTTPError`, malformed JSON, and non-dict JSON. | Sends proper `Content-Type` UTF-8 JSON and maps all HTTP/JSON failures to `RuntimeError`. |
+| `test_allocate_esp32_mock_transport_syncs_config_once` | Protocol Flow | Allocates two calls against a mocked transport recording every URL. | Calls `POST /config` once per building followed by one `POST /allocate` per request. |
+| `test_allocate_esp32_retries_transient_timeout_and_succeeds` | Resilience | Fails first `POST /allocate` with `TimeoutError`, succeeds on retry (`esp32_retries=1`). | Retries transparently and returns the ESP32's assigned `elevator_id`. |
+| `test_allocate_esp32_timeout_raises_without_fallback` | Error Handling | Exhausts retries with `fallback_to_local=False`. | Raises `RuntimeError`. |
+| `test_allocate_esp32_fallback_to_local_on_disconnect` | Resilience / Fallback | Disconnects ESP32 with `fallback_to_local=True`. | Falls back seamlessly to `_allocate_local()` and increments `esp32_fallback_count`. |
+| `test_esp32_emulator_core_end_to_end_simulation` | HIL Integration | Runs 20 `UP_PEAK` calls on `data/building_config.json` against `EmbeddedAllocatorCore` over JSON wire. | All 20 calls complete (60 rows), 1 config sync, 20 allocations, 100% Rule 8 compliance. |
+| `test_main_cli_esp32_mode_end_to_end` | CLI / HIL | Runs `main.py --mode ESP32` end-to-end against `EmbeddedAllocatorCore` and exports `output.csv`. | Exit code `0`, valid 24-row `output.csv`, exact `EmbeddedAllocatorCore` request count. |
+| `test_esp32_http_loopback_live_socket` | Live TCP Smoke | Spins up `create_esp32_mock_server("127.0.0.1", 0)` and performs real HTTP `GET /health` + `POST /config` + `POST /allocate` (skips cleanly if sandbox restricts TCP loopback). | Verifies real socket round-trip end-to-end when sockets are permitted. |
+
+---
+
+### 4.10 Per-Elevator Excel (`.xlsx`) Report — `tests/test_excel_report.py` (Implemented — 3 tests)
+
+Covers `simulator/excel_report.py` (`build_elevator_activity_rows`, pure-Python OpenXML `export_excel_report`), `SimulationEngine.export_excel_report()`, and `--export-excel` in `main.py`.
+
+| Test Case | Category | Description | Expected Behavior |
+| :--- | :--- | :--- | :--- |
+| `test_build_elevator_activity_rows_tracks_inside_and_waiting_counts` | Telemetry / Accounting | Runs 2 simultaneous calls and checks onboard passenger counts, floor waiting counts, Hebrew descriptions, and peak occupancy. | Exact `persons_inside` and `waiting_on_floor` at every `ASSIGN`/`PICKUP`/`DROPOFF` and accurate summary row. |
+| `test_export_excel_report_produces_valid_multisheet_xlsx` | OpenXML `.xlsx` | Exports a 12-call `Ariel Tower` run to `.xlsx` and parses internal ZIP + XML structure. | Valid `.xlsx` with 4 RTL worksheets (`סיכום מעליות`, `יומן מלא`, `מעלית E1`, `מעלית E2`). |
+| `test_main_cli_export_excel_flag` | CLI Integration | Runs `main.py --export-excel report.xlsx`. | Exit code `0`, writes valid `.xlsx` ZIP workbook. |
+
+

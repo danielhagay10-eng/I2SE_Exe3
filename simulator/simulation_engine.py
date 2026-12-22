@@ -312,6 +312,18 @@ class SimulationEngine:
                     ]
                 )
 
+    def export_excel_report(self, output_path: str | Path) -> Path:
+        """Export a multi-sheet Hebrew Excel (`.xlsx`) activity report for every elevator.
+
+        Includes a summary sheet, combined chronological log, and a dedicated worksheet
+        per elevator detailing every assignment, pickup, dropoff, onboard passenger count,
+        waiting passengers on the floor, and timing metrics.
+        """
+        from simulator.excel_report import export_excel_report
+
+        sorted_records = sorted(self.output_records, key=lambda r: r["time_s"])
+        return export_excel_report(self.building, sorted_records, output_path)
+
     def get_metrics(self) -> dict:
         """Compute aggregate performance metrics defined in Contract Section 12.
 
